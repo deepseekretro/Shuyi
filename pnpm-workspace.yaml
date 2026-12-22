@@ -1,0 +1,6 @@
+minimumReleaseAgeExclude:
+  - '@astrojs/internal-helpers@0.14.1'
+  - '@astrojs/node@11.2.2'
+  - '@astrojs/react-renderer@0.1.6'
+  - '@astrojs/react@7.1.11'
+  - '@astrojs/runtime@0.1.5'

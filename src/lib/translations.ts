@@ -1,0 +1,2020 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { extractPdf, renderPdfCover } from "@/lib/pdf";
+import {
+  isTranslatableExtension,
+  listUploads,
+  resolveUpload,
+  uploadFilePath,
+  type UploadRecord,
+} from "@/lib/uploads";
+import { isWebhookConfigured, notifyWebhook } from "@/lib/webhook";
+
+const execFileAsync = promisify(execFile);
+
+export const TRANSLATIONS_DIR =
+  process.env.LIBREGET_TRANSLATION_DIR || path.resolve(process.cwd(), "translations");
+
+const PDF_DOC_MAX_CHARS = Math.max(
+  1200,
+  Number(process.env.LIBREGET_PDF_DOC_MAX_CHARS) || 3600,
+);
+
+export type BookStatus = "translating" | "done" | "error";
+
+export interface ChapterRecord {
+  id: string;
+  index: number;
+  title: string;
+  sourceTitle?: string;
+  file: string;
+  sourceFile?: string;
+  charCount: number;
+  status?: "pending" | "done";
+}
+
+export interface BookRecord {
+  id: string;
+  uploadId: string;
+  sourceName: string;
+  title: string;
+  titleZh: string;
+  author?: string;
+  sourceLang?: string;
+  targetLang: string;
+  status: BookStatus;
+  progress: number;
+  message?: string;
+  totalDocuments: number;
+  translatedDocuments: number;
+  createdAt: string;
+  updatedAt: string;
+  translationMode?: "model" | "google";
+  sourceType?: "epub" | "pdf";
+  coverFile?: string;
+  coverMime?: string;
+  currentBatch?: number[];
+  translatedImages?: string[];
+  skippedImages?: string[];
+  chapters: ChapterRecord[];
+}
+
+export interface BookImageInfo {
+  name: string;
+  path: string;
+  url: string;
+  size: number;
+  mime: string;
+  translated: boolean;
+  skipped: boolean;
+}
+
+export interface VfsEntry {
+  name: string;
+  displayName: string;
+  path: string;
+  type: "directory" | "file";
+  size?: number;
+  mime?: string;
+  bookId?: string;
+  chapterId?: string;
+}
+
+interface ExtractedBlock {
+  text: string;
+  kind: "heading" | "paragraph" | "image";
+  level?: number;
+  imageSrc?: string;
+  imageAlt?: string;
+  imageId?: string;
+}
+
+interface ExtractedImage {
+  id: string;
+  data: Buffer;
+  mime: string;
+}
+
+interface ExtractedDocument {
+  href: string;
+  blocks: ExtractedBlock[];
+  pageNumber?: number;
+  part?: number;
+  parts?: number;
+}
+
+interface CoverImage {
+  data: Buffer;
+  ext: string;
+  mime: string;
+}
+
+interface ExtractedBook {
+  title?: string;
+  author?: string;
+  language?: string;
+  documents: ExtractedDocument[];
+  sourceType: "epub" | "pdf";
+  cover?: CoverImage;
+  images?: ExtractedImage[];
+}
+
+const inFlight = new Map<string, Promise<BookRecord>>();
+const cancelledBookIds = new Set<string>();
+
+function bookDir(id: string): string {
+  return path.join(TRANSLATIONS_DIR, id);
+}
+
+function validateBookId(id: string): string {
+  if (!/^[a-f0-9]{12}$/i.test(id)) throw new Error("Invalid book id");
+  return id.toLowerCase();
+}
+
+const bookLocks = new Map<string, Promise<unknown>>();
+
+async function withBookLock<T>(bookId: string, task: () => Promise<T>): Promise<T> {
+  const previous = bookLocks.get(bookId) ?? Promise.resolve();
+  const run = previous.catch(() => undefined).then(task);
+  const tail = run.catch(() => undefined);
+  bookLocks.set(bookId, tail);
+  try {
+    return await run;
+  } finally {
+    if (bookLocks.get(bookId) === tail) bookLocks.delete(bookId);
+  }
+}
+
+async function writeJson(filePath: string, data: unknown): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), "utf8");
+  await fs.rename(tmpPath, filePath);
+}
+
+async function readBookRecord(id: string): Promise<BookRecord | null> {
+  let safeId: string;
+  try {
+    safeId = validateBookId(id);
+  } catch {
+    return null;
+  }
+  try {
+    const raw = await fs.readFile(path.join(bookDir(safeId), "book.json"), "utf8");
+    const book = JSON.parse(raw) as BookRecord;
+    const legacyDone = book.status === "done";
+    return {
+      ...book,
+      chapters: (book.chapters ?? []).map((chapter) => ({
+        ...chapter,
+        status:
+          chapter.status ??
+          (legacyDone || chapter.charCount > 0 ? "done" : "pending"),
+      })),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function listBooks(): Promise<BookRecord[]> {
+  await fs.mkdir(TRANSLATIONS_DIR, { recursive: true });
+  let uploadIds: Set<string> | null = null;
+  try {
+    uploadIds = new Set((await listUploads()).map((upload) => upload.id));
+  } catch {
+    uploadIds = null;
+  }
+  const entries = await fs.readdir(TRANSLATIONS_DIR, { withFileTypes: true });
+  const books: BookRecord[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !/^[a-f0-9]{12}$/i.test(entry.name)) continue;
+    const book = await readBookRecord(entry.name);
+    if (!book) continue;
+    if (uploadIds && !uploadIds.has(book.id)) {
+      // The source upload was deleted: remove its translation record so it
+      // never lingers as "translating" in the library.
+      cancelledBookIds.add(book.id);
+      await fs.rm(bookDir(book.id), { recursive: true, force: true }).catch(() => undefined);
+      continue;
+    }
+    books.push(book);
+  }
+  return books.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export async function getBook(id: string): Promise<BookRecord | null> {
+  return readBookRecord(id);
+}
+
+export async function deleteBook(id: string): Promise<BookRecord | null> {
+  const book = await readBookRecord(id);
+  if (!book) return null;
+  cancelledBookIds.add(book.id);
+  const flight = inFlight.get(book.id);
+  if (flight) await flight.catch(() => undefined);
+  await withBookLock(book.id, async () => {
+    await fs.rm(bookDir(book.id), { recursive: true, force: true });
+  });
+  return book;
+}
+
+export async function ensureBookCover(
+  idOrName: string,
+): Promise<{ data: Buffer; mime: string } | null> {
+  let bookId: string;
+  try {
+    bookId = validateBookId(idOrName);
+  } catch {
+    return null;
+  }
+  return withBookLock(bookId, async () => {
+    const book = await readBookRecord(bookId);
+    if (!book) return null;
+    if (book.coverFile) {
+      try {
+        const data = await fs.readFile(path.join(bookDir(bookId), book.coverFile));
+        return {
+          data,
+          mime:
+            book.coverMime ||
+            IMAGE_MIME_BY_EXT[path.extname(book.coverFile).toLowerCase()] ||
+            "image/jpeg",
+        };
+      } catch {
+        // Regenerate below if the cached cover file is missing.
+      }
+    }
+    for (const candidate of ["cover.jpg", "cover.jpeg", "cover.png", "cover.webp", "cover.gif"]) {
+      try {
+        const data = await fs.readFile(path.join(bookDir(bookId), candidate));
+        return {
+          data,
+          mime: IMAGE_MIME_BY_EXT[path.extname(candidate).toLowerCase()] || "image/jpeg",
+        };
+      } catch {
+        // Try the next cached cover file name.
+      }
+    }
+    const upload = await resolveUpload(book.uploadId);
+    if (!upload) return null;
+    let cover: CoverImage | null = null;
+    try {
+      const ext = upload.extension.toLowerCase();
+      if (ext === ".pdf") {
+        cover = await renderPdfCover(uploadFilePath(upload));
+      } else if (ext === ".epub") {
+        cover = await extractEpubCover(uploadFilePath(upload));
+      }
+    } catch (error) {
+      console.error("[cover] extract failed", bookId, error);
+    }
+    if (!cover) return null;
+    const coverFile = `cover.${cover.ext}`;
+    await fs.writeFile(path.join(bookDir(bookId), coverFile), cover.data);
+    // Do not rewrite book.json here: cover requests can race with translateBook's
+    // initial book.json write and would overwrite chapters/progress with a stale record.
+    return { data: cover.data, mime: cover.mime };
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* HTML / EPUB helpers                                                 */
+/* ------------------------------------------------------------------ */
+
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  mdash: "—",
+  ndash: "–",
+  hellip: "…",
+  lsquo: "‘",
+  rsquo: "’",
+  ldquo: "“",
+  rdquo: "”",
+  bull: "•",
+  middot: "·",
+  copy: "©",
+  reg: "®",
+  trade: "™",
+  eacute: "é",
+  egrave: "è",
+  ouml: "ö",
+  uuml: "ü",
+  auml: "ä",
+  szlig: "ß",
+};
+
+function decodeEntities(input: string): string {
+  return input
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&([a-z][a-z0-9]+);/gi, (match, name) => NAMED_ENTITIES[name] ?? NAMED_ENTITIES[name.toLowerCase()] ?? match);
+}
+
+function htmlToText(fragment: string): string {
+  return decodeEntities(
+    fragment
+      .replace(/<br\s*\/?>/gi, " ")
+      .replace(/<[^>]+>/g, " "),
+  )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isHeadingText(text: string, tag: string): boolean {
+  if (/^h[1-6]$/i.test(tag)) return true;
+  if (/^(chapter|part|introduction|conclusion|acknowledgments?|notes|contents|epilogue|prologue|about the author|title page|copyright)\b/i.test(text)) {
+    return true;
+  }
+  if (text.length <= 90 && /^[“"'‘]?[A-Z0-9][^.!?]*[”"'’]?$/.test(text) && !/[.!?]$/.test(text)) {
+    return true;
+  }
+  return false;
+}
+
+const BLOCK_TAGS = new Set([
+  "p",
+  "li",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "blockquote",
+  "div",
+]);
+
+function decodeHtmlAttr(value: string): string {
+  return decodeEntities(value).trim();
+}
+
+function extractBlocksFromXhtml(html: string): ExtractedBlock[] {
+  const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(html);
+  const body = (bodyMatch ? bodyMatch[1] : html)
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ");
+  const blocks: ExtractedBlock[] = [];
+  const tagStack: string[] = [];
+  let buffer = "";
+  const currentBlockTag = (): string | null => {
+    for (let i = tagStack.length - 1; i >= 0; i -= 1) {
+      if (BLOCK_TAGS.has(tagStack[i])) return tagStack[i];
+    }
+    return null;
+  };
+  const flush = () => {
+    const text = decodeEntities(buffer).replace(/\s+/g, " ").trim();
+    buffer = "";
+    if (!text || text.length < 2) return;
+    const previous = blocks[blocks.length - 1];
+    if (previous && previous.kind !== "image" && previous.text === text) return;
+    const tag = currentBlockTag() ?? "p";
+    const heading = isHeadingText(text, tag);
+    blocks.push({
+      text,
+      kind: heading ? "heading" : "paragraph",
+      level: /^h[1-6]$/i.test(tag) ? Number(tag.slice(1)) : undefined,
+    });
+  };
+  const tokenPattern = /<[^>]+>|[^<]+/g;
+  let token: RegExpExecArray | null;
+  while ((token = tokenPattern.exec(body)) !== null) {
+    const piece = token[0];
+    if (!piece.startsWith("<")) {
+      buffer += piece;
+      continue;
+    }
+    const closing = /^<\s*\//.test(piece);
+    const nameMatch = /^<\s*\/?\s*([a-zA-Z0-9:_-]+)/.exec(piece);
+    const name = nameMatch ? nameMatch[1].toLowerCase() : "";
+    if (!name) continue;
+    if (!closing && (name === "img" || name === "image")) {
+      const srcMatch =
+        /\bsrc\s*=\s*["']([^"']+)["']/i.exec(piece) ??
+        /\b(?:xlink:)?href\s*=\s*["']([^"']+)["']/i.exec(piece);
+      const altMatch = /\balt\s*=\s*["']([^"']*)["']/i.exec(piece)?.[1];
+      flush();
+      if (srcMatch?.[1]) {
+        const alt = altMatch ? decodeHtmlAttr(altMatch) : "";
+        blocks.push({
+          text: alt || "图片",
+          kind: "image",
+          imageSrc: decodeHtmlAttr(srcMatch[1]),
+          imageAlt: alt,
+        });
+      }
+      continue;
+    }
+    if (name === "br") {
+      buffer += " ";
+      continue;
+    }
+    if (!BLOCK_TAGS.has(name)) continue;
+    if (!closing) {
+      if (!/\/\s*>$/.test(piece)) {
+        flush();
+        tagStack.push(name);
+      }
+    } else {
+      flush();
+      const stackIndex = tagStack.lastIndexOf(name);
+      if (stackIndex >= 0) tagStack.length = stackIndex;
+    }
+  }
+  flush();
+  return blocks;
+}
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".svg": "image/svg+xml",
+  ".bmp": "image/bmp",
+};
+
+function parseOpf(opf: string): {
+  title: string;
+  author?: string;
+  language?: string;
+  spine: string[];
+  coverHref?: string;
+} {
+  const title =
+    decodeEntities(/<dc:title[^>]*>([\s\S]*?)<\/dc:title>/i.exec(opf)?.[1] ?? "").trim() ||
+    "Untitled Book";
+  const author =
+    decodeEntities(/<dc:creator[^>]*>([\s\S]*?)<\/dc:creator>/i.exec(opf)?.[1] ?? "").trim() ||
+    undefined;
+  const language =
+    decodeEntities(/<dc:language[^>]*>([\s\S]*?)<\/dc:language>/i.exec(opf)?.[1] ?? "").trim() ||
+    undefined;
+  const manifest = new Map<
+    string,
+    { href: string; mediaType?: string; properties?: string }
+  >();
+  for (const item of opf.matchAll(/<item\b[^>]*>/gi)) {
+    const tag = item[0];
+    const id = /\bid="([^"]+)"/i.exec(tag)?.[1];
+    const href = /\bhref="([^"]+)"/i.exec(tag)?.[1];
+    const mediaType = /\bmedia-type="([^"]+)"/i.exec(tag)?.[1];
+    const properties = /\bproperties="([^"]+)"/i.exec(tag)?.[1];
+    if (id && href) {
+      manifest.set(id, { href: decodeEntities(href), mediaType, properties });
+    }
+  }
+  const spine: string[] = [];
+  for (const itemref of opf.matchAll(/<itemref\b[^>]*>/gi)) {
+    const idref = /\bidref="([^"]+)"/i.exec(itemref[0])?.[1];
+    if (!idref) continue;
+    const href = manifest.get(idref)?.href;
+    if (href) spine.push(href);
+  }
+
+  const metaCoverId =
+    /<meta\b[^>]*\bname="cover"[^>]*\bcontent="([^"]+)"/i.exec(opf)?.[1] ??
+    /<meta\b[^>]*\bcontent="([^"]+)"[^>]*\bname="cover"/i.exec(opf)?.[1];
+  let coverHref = metaCoverId ? manifest.get(metaCoverId)?.href : undefined;
+  if (!coverHref) {
+    for (const item of manifest.values()) {
+      if (item.properties?.split(/\s+/).includes("cover-image")) {
+        coverHref = item.href;
+        break;
+      }
+    }
+  }
+  if (!coverHref) {
+    for (const [id, item] of manifest) {
+      if (item.mediaType?.startsWith("image/") && /cover/i.test(`${id} ${item.href}`)) {
+        coverHref = item.href;
+        break;
+      }
+    }
+  }
+  if (!coverHref) {
+    for (const item of manifest.values()) {
+      if (item.mediaType?.startsWith("image/")) {
+        coverHref = item.href;
+        break;
+      }
+    }
+  }
+  return { title, author, language, spine, coverHref };
+}
+
+async function findEpubCoverFile(
+  tempDir: string,
+  opfPath: string,
+  coverHref?: string,
+): Promise<string | null> {
+  const root = path.resolve(tempDir);
+  const isInside = (candidate: string) =>
+    candidate === root || candidate.startsWith(`${root}${path.sep}`);
+  const tryCandidate = async (candidate: string): Promise<string | null> => {
+    if (!isInside(candidate)) return null;
+    const ext = path.extname(candidate).toLowerCase();
+    if (IMAGE_MIME_BY_EXT[ext]) {
+      try {
+        await fs.access(candidate);
+        return candidate;
+      } catch {
+        return null;
+      }
+    }
+    if (ext === ".xhtml" || ext === ".html" || ext === ".htm") {
+      try {
+        const html = await fs.readFile(candidate, "utf8");
+        const imgSrc =
+          /<img\b[^>]*\bsrc=["']([^"']+)["']/i.exec(html)?.[1] ??
+          /<image\b[^>]*\b(?:xlink:)?href=["']([^"']+)["']/i.exec(html)?.[1];
+        if (imgSrc) {
+          const resolved = path.resolve(
+            path.dirname(candidate),
+            decodeEntities(imgSrc).split("#")[0],
+          );
+          const imageExt = path.extname(resolved).toLowerCase();
+          if (isInside(resolved) && IMAGE_MIME_BY_EXT[imageExt]) {
+            try {
+              await fs.access(resolved);
+              return resolved;
+            } catch {
+              // fall through
+            }
+          }
+        }
+      } catch {
+        // fall through
+      }
+    }
+    return null;
+  };
+
+  if (coverHref) {
+    const direct = await tryCandidate(
+      path.resolve(path.dirname(opfPath), decodeEntities(coverHref).split("#")[0]),
+    );
+    if (direct) return direct;
+  }
+
+  // Fallback: scan for a file named cover.* anywhere in the extracted EPUB.
+  const stack = [root];
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    let entries: import("node:fs").Dirent[];
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (/^cover\.(jpe?g|png|webp|gif)$/i.test(entry.name)) {
+        return full;
+      }
+    }
+  }
+  return null;
+}
+
+async function extractEpubCover(filePath: string): Promise<CoverImage | null> {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "shuyi-cover-"));
+  try {
+    await execFileAsync("unzip", ["-q", "-o", filePath, "-d", tempDir], {
+      timeout: 60000,
+      maxBuffer: 20 * 1024 * 1024,
+    });
+    const container = await fs.readFile(path.join(tempDir, "META-INF", "container.xml"), "utf8");
+    const rootfile = /full-path="([^"]+)"/i.exec(container)?.[1];
+    if (!rootfile) return null;
+    const opfPath = path.join(tempDir, rootfile);
+    const opf = await fs.readFile(opfPath, "utf8");
+    const parsed = parseOpf(opf);
+    const coverFile = await findEpubCoverFile(tempDir, opfPath, parsed.coverHref);
+    if (!coverFile) return null;
+    const data = await fs.readFile(coverFile);
+    const ext = path.extname(coverFile).toLowerCase().replace(/^\./, "") || "jpg";
+    const mime = IMAGE_MIME_BY_EXT[`.${ext}`] ?? "image/jpeg";
+    return { data, ext, mime };
+  } catch (error) {
+    console.error("[epub] cover extract failed", error);
+    return null;
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+async function extractEpub(filePath: string): Promise<{
+  title: string;
+  author?: string;
+  language?: string;
+  documents: ExtractedDocument[];
+  cover?: CoverImage;
+}> {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "shuyi-epub-"));
+  try {
+    await execFileAsync("unzip", ["-q", "-o", filePath, "-d", tempDir], {
+      timeout: 60000,
+      maxBuffer: 20 * 1024 * 1024,
+    });
+    const container = await fs.readFile(path.join(tempDir, "META-INF", "container.xml"), "utf8");
+    const rootfile = /full-path="([^"]+)"/i.exec(container)?.[1];
+    if (!rootfile) throw new Error("EPUB container.xml missing rootfile");
+    const opfPath = path.join(tempDir, rootfile);
+    const opfDir = path.dirname(opfPath);
+    const opf = await fs.readFile(opfPath, "utf8");
+    const parsed = parseOpf(opf);
+    const documents: ExtractedDocument[] = [];
+    const images: ExtractedImage[] = [];
+    let leadingBlocks: ExtractedBlock[] = [];
+    const imageIdByFile = new Map<string, string>();
+    const root = path.resolve(tempDir);
+    const isInside = (candidate: string) =>
+      candidate === root || candidate.startsWith(`${root}${path.sep}`);
+    for (const href of parsed.spine) {
+      const cleanHref = href.split("#")[0];
+      const file = path.resolve(opfDir, cleanHref);
+      if (!isInside(file)) continue;
+      let html: string;
+      try {
+        html = await fs.readFile(file, "utf8");
+      } catch {
+        continue;
+      }
+      const blocks = extractBlocksFromXhtml(html);
+      for (const block of blocks) {
+        if (block.kind !== "image" || !block.imageSrc) continue;
+        const rawSrc = block.imageSrc.split("#")[0];
+        let resolved = path.resolve(path.dirname(file), rawSrc);
+        if (!isInside(resolved)) {
+          try {
+            resolved = path.resolve(path.dirname(file), decodeURIComponent(rawSrc));
+          } catch {
+            // keep original resolution
+          }
+        }
+        const ext = path.extname(resolved).toLowerCase();
+        const mime = IMAGE_MIME_BY_EXT[ext];
+        if (!mime || !isInside(resolved)) {
+          block.text = `[图片占位]${block.imageAlt ? ` ${block.imageAlt}` : ""}`;
+          continue;
+        }
+        try {
+          let imageId = imageIdByFile.get(resolved);
+          if (!imageId) {
+            const data = await fs.readFile(resolved);
+            imageId = `img-${String(images.length + 1).padStart(4, "0")}${ext}`;
+            images.push({ id: imageId, data, mime });
+            imageIdByFile.set(resolved, imageId);
+          }
+          block.imageId = imageId;
+          delete block.imageSrc;
+        } catch {
+          block.text = `[图片占位]${block.imageAlt ? ` ${block.imageAlt}` : ""}`;
+        }
+      }
+      if (blocks.length === 0) continue;
+      const hasText = blocks.some((block) => block.kind !== "image");
+      if (!hasText) {
+        // Image-only spine pages (cover, full-page illustrations) are merged
+        // into the adjacent chapter instead of becoming their own chapter.
+        if (documents.length > 0) {
+          documents[documents.length - 1].blocks.push(...blocks);
+        } else {
+          leadingBlocks.push(...blocks);
+        }
+        continue;
+      }
+      if (leadingBlocks.length > 0) {
+        blocks.unshift(...leadingBlocks);
+        leadingBlocks = [];
+      }
+      documents.push({ href: cleanHref, blocks });
+    }
+    let cover: CoverImage | undefined;
+    const coverFile = await findEpubCoverFile(tempDir, opfPath, parsed.coverHref);
+    if (coverFile) {
+      try {
+        const data = await fs.readFile(coverFile);
+        const ext = path.extname(coverFile).toLowerCase().replace(/^\./, "") || "jpg";
+        const mime = IMAGE_MIME_BY_EXT[`.${ext}`] ?? "image/jpeg";
+        cover = { data, ext, mime };
+      } catch {
+        // Cover is optional; continue without it.
+      }
+    }
+    return {
+      title: parsed.title,
+      author: parsed.author,
+      language: parsed.language,
+      documents,
+      cover,
+      images,
+    };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+function stripBookExtension(name: string): string {
+  return String(name || "Untitled Book").replace(/\.(epub|pdf)$/i, "").trim() || "Untitled Book";
+}
+
+function splitTextToChunks(text: string, maxChars: number): string[] {
+  if (text.length <= maxChars) return [text];
+  const sentences = text.split(/(?<=[.!?。！？])\s+/);
+  const chunks: string[] = [];
+  let current = "";
+  for (const sentence of sentences) {
+    if (sentence.length > maxChars) {
+      if (current) {
+        chunks.push(current);
+        current = "";
+      }
+      for (let i = 0; i < sentence.length; i += maxChars) {
+        chunks.push(sentence.slice(i, i + maxChars));
+      }
+      continue;
+    }
+    if (current && current.length + 1 + sentence.length > maxChars) {
+      chunks.push(current);
+      current = sentence;
+    } else {
+      current = current ? `${current} ${sentence}` : sentence;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+function pdfPageToDocuments(page: {
+  pageNumber: number;
+  blocks: ExtractedBlock[];
+}): ExtractedDocument[] {
+  const totalChars = page.blocks.reduce((sum, block) => sum + block.text.length, 0);
+  if (totalChars === 0) return [];
+  if (totalChars <= PDF_DOC_MAX_CHARS) {
+    return [
+      {
+        href: `page-${page.pageNumber}`,
+        blocks: page.blocks.map((block) => ({ ...block })),
+        pageNumber: page.pageNumber,
+      },
+    ];
+  }
+
+  const documents: ExtractedDocument[] = [];
+  let currentBlocks: ExtractedBlock[] = [];
+  let currentChars = 0;
+  const flush = () => {
+    if (currentBlocks.length === 0) return;
+    documents.push({
+      href: `page-${page.pageNumber}-${documents.length + 1}`,
+      blocks: currentBlocks,
+      pageNumber: page.pageNumber,
+    });
+    currentBlocks = [];
+    currentChars = 0;
+  };
+
+  for (const block of page.blocks) {
+    const pieces =
+      block.text.length > PDF_DOC_MAX_CHARS
+        ? splitTextToChunks(block.text, PDF_DOC_MAX_CHARS)
+        : [block.text];
+    for (let i = 0; i < pieces.length; i += 1) {
+      const text = pieces[i];
+      const kind = block.kind === "heading" && i === 0 ? "heading" : "paragraph";
+      if (currentBlocks.length > 0 && currentChars + text.length > PDF_DOC_MAX_CHARS) {
+        flush();
+      }
+      currentBlocks.push({
+        text,
+        kind,
+        level: kind === "heading" ? block.level : undefined,
+      });
+      currentChars += text.length;
+    }
+  }
+  flush();
+
+  if (documents.length > 1) {
+    documents.forEach((doc, index) => {
+      doc.part = index + 1;
+      doc.parts = documents.length;
+    });
+  }
+  return documents;
+}
+
+async function extractPdfBook(filePath: string): Promise<ExtractedBook> {
+  const pdf = await extractPdf(filePath);
+  const documents: ExtractedDocument[] = [];
+  for (const page of pdf.pages) {
+    documents.push(...pdfPageToDocuments(page));
+  }
+  const cover = (await renderPdfCover(filePath)) ?? undefined;
+  return {
+    title: pdf.title,
+    author: pdf.author,
+    language: pdf.language,
+    documents,
+    sourceType: "pdf",
+    cover,
+  };
+}
+
+async function extractBook(upload: UploadRecord): Promise<ExtractedBook> {
+  if (upload.extension.toLowerCase() === ".pdf") {
+    return extractPdfBook(uploadFilePath(upload));
+  }
+  const epub = await extractEpub(uploadFilePath(upload));
+  return { ...epub, sourceType: "epub" };
+}
+
+/* ------------------------------------------------------------------ */
+/* Translation (model-driven via MCP + webhook)                        */
+/* ------------------------------------------------------------------ */
+
+const TRANSLATION_BATCH_SIZE = Math.max(
+  1,
+  Number(process.env.LIBREGET_TRANSLATION_BATCH_SIZE) || 4,
+);
+
+function sourceMarkdownFromDoc(doc: ExtractedDocument): string {
+  const lines: string[] = [];
+  for (const block of doc.blocks) {
+    if (block.kind === "image") {
+      const alt = (block.imageAlt || "图片").replace(/[\[\]\r\n]/g, " ").trim() || "图片";
+      if (block.imageId) {
+        lines.push(`![${alt}](../images/${block.imageId})`);
+      } else {
+        lines.push(`> [图片占位] ${alt}`);
+      }
+      lines.push("");
+      continue;
+    }
+    const text = block.text.replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    const level = block.level && block.level >= 1 && block.level <= 4 ? block.level : 2;
+    if (block.kind === "heading") {
+      lines.push(`${"#".repeat(level)} ${text}`);
+    } else {
+      lines.push(text);
+    }
+    lines.push("");
+  }
+  return lines.join("\n").trim() + "\n";
+}
+
+function imageRefsInMarkdown(markdown: string): string[] {
+  const refs: string[] = [];
+  for (const match of markdown.matchAll(/!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
+    const ref = match[1]?.trim();
+    if (ref) refs.push(ref);
+  }
+  return refs;
+}
+
+function imageRefKey(ref: string): string {
+  return ref.split(/[?#]/)[0].split("/").pop() || ref;
+}
+
+function ensureImagePlaceholders(source: string, translated: string): string {
+  const sourceRefs = Array.from(new Set(imageRefsInMarkdown(source)));
+  if (sourceRefs.length === 0) return translated;
+  const existing = new Set(imageRefsInMarkdown(translated).map(imageRefKey));
+  const missing = sourceRefs.filter((ref) => !existing.has(imageRefKey(ref)));
+  if (missing.length === 0) return translated;
+  const suffix = missing.map((ref) => `![图片](${ref})`).join("\n\n");
+  return `${translated.replace(/\s+$/, "")}\n\n${suffix}\n`;
+}
+
+function hasChinese(text: string): boolean {
+  return /[\u3400-\u9fff]/.test(text);
+}
+
+function pendingChapterIndexes(book: BookRecord): number[] {
+  return book.chapters
+    .filter(
+      (chapter) =>
+        (chapter.status ?? (book.status === "done" ? "done" : "pending")) !== "done",
+    )
+    .map((chapter) => chapter.index);
+}
+
+function pickBatch(book: BookRecord): number[] {
+  return pendingChapterIndexes(book).slice(0, TRANSLATION_BATCH_SIZE);
+}
+
+async function writeTocAndReadme(book: BookRecord): Promise<void> {
+  const targetDir = bookDir(book.id);
+  const tocLines = book.chapters.map(
+    (chapter) =>
+      `${chapter.index}. [${chapter.title}](chapters/${chapter.id}.md) · ${chapter.charCount.toLocaleString()} 字`,
+  );
+  await fs.writeFile(
+    path.join(targetDir, "toc.md"),
+    `# ${book.titleZh}\n\n> ${book.title}${book.author ? ` · ${book.author}` : ""}\n\n共 ${book.chapters.length} 个章节，约 ${book.chapters.reduce((sum, c) => sum + c.charCount, 0).toLocaleString()} 字。\n\n## 目录\n\n${tocLines.join("\n")}\n`,
+    "utf8",
+  );
+  await fs.writeFile(
+    path.join(targetDir, "README.md"),
+    `# ${book.titleZh}\n\n- 原书名：${book.title}\n- 作者：${book.author ?? "未知"}\n- 原文语言：${book.sourceLang ?? "未知"}\n- 翻译语言：简体中文\n- 翻译方式：大模型经 MCP 翻译\n- 上传文件：${book.sourceName}\n- 上传 ID：${book.uploadId}\n- 章节数：${book.chapters.length}\n- 生成时间：${new Date().toISOString()}\n\n入口文件：\`目录.md\` 或 \`chapters/\` 目录。\n`,
+    "utf8",
+  );
+}
+
+function batchChapterPayload(
+  book: BookRecord,
+  batch: number[],
+): Array<{ index: number; id: string; title: string; sourcePath: string }> {
+  return batch
+    .map((index) => {
+      const chapter = book.chapters.find((c) => c.index === index);
+      if (!chapter) return null;
+      return {
+        index: chapter.index,
+        id: chapter.id,
+        title: chapter.sourceTitle || chapter.title,
+        sourcePath: `/library/${book.id}/source/${chapter.id}.md`,
+      };
+    })
+    .filter(
+      (item): item is { index: number; id: string; title: string; sourcePath: string } =>
+        item !== null,
+    );
+}
+
+function buildTranslationPrompt(
+  book: BookRecord,
+  imageCount: number,
+  pendingImageCount = imageCount,
+): string {
+  const lines = [
+    `你是专业图书译者。请把《${book.title}》完整翻译为简体中文。`,
+    `- bookId：${book.id}`,
+    `- 原文语言：${book.sourceLang || "未知"}${book.author ? `；作者：${book.author}` : ""}`,
+    `- 章节数：${book.chapters.length}${imageCount > 0 ? `；插图数：${imageCount}（待处理 ${pendingImageCount}）` : ""}`,
+    `- 原文路径：/library/${book.id}/source/{四位章节号}.md`,
+    `- 译文保存路径：/library/${book.id}/chapters/{四位章节号}.md`,
+    ...(imageCount > 0 ? [`- 插图路径：/library/${book.id}/images/{文件名}`] : []),
+    "",
+    "处理要求：",
+    "1. 逐章完整翻译为自然流畅的简体中文，不漏译、不概括、不添加原文没有的内容；保留 Markdown 标题、段落、列表、引用、表格等结构。",
+    "2. 保留图片占位：原文中的 `![说明](../images/xxx.jpg)` 行必须保留在译文中，可翻译说明文字，但图片路径 `../images/xxx.jpg` 不得修改、删除或编造；没有图片的章节不要新增图片。",
+    ...(imageCount > 0
+      ? [
+          "3. 翻译并重建插图文字：不要使用 OCR 工具。逐张调用 get_book_image（或 read_virtual_file 读取 /library/<bookId>/images/<name>）把图片直接交给多模态模型查看，识别图中所有外文文字并翻译为简体中文，重建图片时保持原图版式、配色、字体风格、图表结构、插画与装饰元素，只把外文文字替换为中文（数字、PART 01 等保留）。用图像编辑/生成工具重建后调用 save_book_image 提交 image_base64，或生成完整 SVG（使用 Noto Sans SC 字体）提交 svg；没有外文文字或已是中文的图片调用 save_book_image 并传 mark_skipped: true。直到 get_translation_job 的 pendingImages 为空。",
+        ]
+      : []),
+    `${imageCount > 0 ? "4" : "3"}. 翻译书籍名称与目录：调用 save_translation_chapter 时必须传入该章的简体中文标题 \`title\`；全书章节保存后调用 update_translation_titles，传入中文书名 \`titleZh\` 与全部章节中文标题 \`titles\`，确保 toc.md、README.md、界面书卡和目录全部为中文。`,
+    `${imageCount > 0 ? "5" : "4"}. 通过 MCP 工具 save_translation_chapter 逐章保存译文；完成后调用 get_translation_job 检查 pendingChapters 为空、tocTranslationRequired 为 false${imageCount > 0 ? "、pendingImages 为空" : ""}。`,
+    `${imageCount > 0 ? "6" : "5"}. 书名原文：${book.title}${book.titleZh && book.titleZh !== book.title ? `；当前中文书名：${book.titleZh}` : ""}。`,
+  ];
+  return lines.join("\n");
+}
+
+function translationRequestPayload(
+  book: BookRecord,
+  batch: number[],
+  imageCount = 0,
+  pendingImageCount = imageCount,
+): Record<string, unknown> {
+  return {
+    bookId: book.id,
+    uploadId: book.uploadId,
+    title: book.title,
+    titleZh: book.titleZh,
+    author: book.author,
+    sourceType: book.sourceType ?? "epub",
+    totalChapters: book.chapters.length,
+    translatedChapters: book.chapters.filter((c) => c.status === "done").length,
+    pendingCount: pendingChapterIndexes(book).length,
+    imageCount,
+    pendingImageCount,
+    batch,
+    batchChapters: batchChapterPayload(book, batch),
+    sourceDir: `/library/${book.id}/source`,
+    tocPath: `/library/${book.id}/toc.md`,
+    mcpEndpoint: "/api/mcp",
+    localMcpEndpoint: "http://127.0.0.1:4321/api/mcp",
+    tocTranslationRequired: true,
+    instructions:
+      "Translate every chapter title and the book title into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh and all chapter titles so toc.md is fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (no OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout/style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text with mark_skipped: true.",
+    prompt: buildTranslationPrompt(book, imageCount, pendingImageCount),
+  };
+}
+
+/**
+ * Whether batch webhook notifications should be sent automatically.
+ * When `LIBREGET_WEBHOOK_BATCHES=false`, batches are not pushed via webhook;
+ * a model reads the job/source and saves chapters over MCP directly.
+ */
+function autoDispatchBatches(): boolean {
+  return process.env.LIBREGET_WEBHOOK_BATCHES?.trim().toLowerCase() !== "false";
+}
+
+async function notifyTranslationBatch(
+  book: BookRecord,
+  batch: number[],
+): Promise<boolean> {
+  if (batch.length === 0 || !autoDispatchBatches()) return true;
+  const images = await collectBookImages(book);
+  const pendingImageCount = images.filter((image) => !image.translated && !image.skipped).length;
+  return notifyWebhook(
+    "book.translate_requested",
+    translationRequestPayload(book, batch, images.length, pendingImageCount),
+  );
+}
+
+async function markTranslationNotifyError(
+  book: BookRecord,
+  message: string,
+): Promise<BookRecord> {
+  book.status = "error";
+  book.message = message;
+  book.updatedAt = new Date().toISOString();
+  await writeJson(path.join(bookDir(book.id), "book.json"), book);
+  return book;
+}
+
+export interface SaveTranslationChapterInput {
+  bookId: string;
+  chapter: number | string;
+  title?: string;
+  content: string;
+}
+
+export async function saveTranslationChapter(
+  input: SaveTranslationChapterInput,
+): Promise<{ book: BookRecord; chapter: ChapterRecord; nextBatch: number[] }> {
+  const bookId = validateBookId(String(input.bookId || "").trim());
+  return withBookLock(bookId, () => saveTranslationChapterUnlocked(input, bookId));
+}
+
+async function saveTranslationChapterUnlocked(
+  input: SaveTranslationChapterInput,
+  bookId: string,
+): Promise<{ book: BookRecord; chapter: ChapterRecord; nextBatch: number[] }> {
+  if (cancelledBookIds.has(bookId)) throw new Error("Book was deleted");
+  const book = await readBookRecord(bookId);
+  if (!book) throw new Error("Book not found");
+
+  const rawChapter = String(input.chapter ?? "").trim();
+  if (!rawChapter) throw new Error("'chapter' is required");
+  const numeric = Number(rawChapter);
+  const chapter = Number.isFinite(numeric)
+    ? book.chapters.find(
+        (c) => c.index === numeric || c.id === rawChapter.padStart(4, "0"),
+      )
+    : book.chapters.find((c) => c.id === rawChapter);
+  if (!chapter) throw new Error(`Chapter not found: ${rawChapter}`);
+
+  const content = String(input.content ?? "").trim();
+  if (!content) throw new Error("'content' is required");
+  const providedTitle = String(input.title ?? "").trim();
+  const firstHeading = /^#\s+(.+)$/m.exec(content)?.[1]?.trim();
+  const title = providedTitle || firstHeading || chapter.title;
+
+  const targetDir = bookDir(bookId);
+  await fs.mkdir(path.join(targetDir, "chapters"), { recursive: true });
+  let finalContent = content;
+  try {
+    const sourceContent = await fs.readFile(
+      path.join(targetDir, chapter.sourceFile || `source/${chapter.id}.md`),
+      "utf8",
+    );
+    finalContent = ensureImagePlaceholders(sourceContent, content);
+  } catch {
+    // Source file may be missing for legacy books; keep the translation as-is.
+  }
+  const markdown = finalContent.endsWith("\n") ? finalContent : `${finalContent}\n`;
+  await fs.writeFile(path.join(targetDir, chapter.file), markdown, "utf8");
+
+  chapter.title = title;
+  chapter.status = "done";
+  chapter.charCount = finalContent
+    .replace(/[#>*`\-\[\]()!]/g, "")
+    .replace(/\s+/g, "").length;
+
+  book.translatedDocuments = book.chapters.filter((c) => c.status === "done").length;
+  const total = book.chapters.length || 1;
+  const pending = pendingChapterIndexes(book);
+  book.updatedAt = new Date().toISOString();
+
+  if (pending.length === 0) {
+    book.status = "done";
+    book.progress = 100;
+    book.message = "翻译完成";
+    book.currentBatch = [];
+    await writeTocAndReadme(book);
+    await writeJson(path.join(targetDir, "book.json"), book);
+    await notifyWebhook("book.translated", {
+      bookId: book.id,
+      uploadId: book.uploadId,
+      title: book.title,
+      titleZh: book.titleZh,
+      author: book.author,
+      sourceType: book.sourceType ?? "epub",
+      chapters: book.chapters.length,
+      totalDocuments: book.totalDocuments,
+      charCount: book.chapters.reduce((sum, c) => sum + c.charCount, 0),
+      libraryPath: `/library/${book.id}`,
+      tocPath: `/library/${book.id}/toc.md`,
+      mcpEndpoint: "/api/mcp",
+      translationMode: "model",
+    }).catch((error) => console.error("[webhook] book.translated", error));
+    return { book, chapter, nextBatch: [] };
+  }
+
+  book.status = "translating";
+  book.progress = Math.min(94, Math.round((book.translatedDocuments / total) * 94));
+  book.message = `大模型翻译中 ${book.translatedDocuments}/${book.chapters.length} 个章节…`;
+  const dispatchBatches = autoDispatchBatches();
+
+  let nextBatch: number[] = [];
+  const active = book.currentBatch ?? [];
+  const activeDone =
+    active.length > 0 &&
+    active.every((idx) => book.chapters.find((c) => c.index === idx)?.status === "done");
+  if (activeDone || active.length === 0) {
+    nextBatch = pickBatch(book);
+    book.currentBatch = nextBatch;
+  }
+  await writeJson(path.join(targetDir, "book.json"), book);
+
+  if (nextBatch.length > 0 && dispatchBatches) {
+    const notified = await notifyTranslationBatch(book, nextBatch).catch((error) => {
+      console.error("[webhook] book.translate_requested", error);
+      return false;
+    });
+    if (!notified) {
+      await markTranslationNotifyError(
+        book,
+        isWebhookConfigured()
+          ? "通知大模型继续翻译失败，请检查 Webhook 后重试"
+          : "未配置翻译 Webhook（LIBREGET_NOTIFY_WEBHOOK）",
+      );
+    }
+  }
+  return { book, chapter, nextBatch };
+}
+
+export async function getTranslationJob(bookId: string): Promise<{
+  book: BookRecord;
+  pendingChapters: number[];
+  batch: number[];
+  batchChapters: Array<{ index: number; id: string; title: string; sourcePath: string }>;
+  toc: Array<{
+    index: number;
+    id: string;
+    title: string;
+    sourceTitle: string;
+    sourcePath: string;
+    status: string;
+    titleTranslated: boolean;
+  }>;
+  ready: boolean;
+  imageCount: number;
+  titleZhTranslated: boolean;
+  tocTranslationRequired: boolean;
+  instructions: string;
+  prompt: string;
+}> {
+  // If preprocessing is still running (e.g. upload triggered it in the
+  // background), wait for it so MCP clients always receive a ready job.
+  const pending = inFlight.get(bookId);
+  if (pending) {
+    await pending.catch(() => undefined);
+  }
+  const book = await readBookRecord(bookId);
+  if (!book) throw new Error("Book not found");
+  const batch = book.currentBatch?.length ? book.currentBatch : pickBatch(book);
+  const toc = book.chapters.map((chapter) => ({
+    index: chapter.index,
+    id: chapter.id,
+    title: chapter.title,
+    sourceTitle: chapter.sourceTitle ?? chapter.title,
+    sourcePath: `/library/${book.id}/${chapter.sourceFile}`,
+    status: chapter.status ?? "pending",
+    titleTranslated: hasChinese(chapter.title),
+  }));
+  const titleZhTranslated = hasChinese(book.titleZh);
+  const images = await collectBookImages(book);
+  const pendingImages = images
+    .filter((image) => !image.translated && !image.skipped)
+    .map((image) => image.name);
+  return {
+    book,
+    pendingChapters: pendingChapterIndexes(book),
+    batch,
+    batchChapters: batchChapterPayload(book, batch),
+    toc,
+    ready: book.totalDocuments > 0 && book.chapters.length > 0,
+    imageCount: images.length,
+    imagesTranslated: images.filter((image) => image.translated).length,
+    imagesSkipped: images.filter((image) => image.skipped).length,
+    pendingImages,
+    imagePrompt: imageTranslationPrompt(book, "<image-name>"),
+    titleZhTranslated,
+    tocTranslationRequired: !titleZhTranslated || toc.some((item) => !item.titleTranslated),
+    instructions:
+      "Translate every chapter title and the book title into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh and all chapter titles so toc.md is fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (do not use OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout and style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with save_book_image and mark_skipped: true.",
+    prompt: buildTranslationPrompt(book, images.length, pendingImages.length),
+  };
+}
+
+function validateImageName(input: string): string {
+  const name = String(input || "").trim();
+  if (
+    !name ||
+    name.includes("/") ||
+    name.includes("\\") ||
+    name.includes("..") ||
+    !/^[a-zA-Z0-9._-]+$/.test(name)
+  ) {
+    throw new Error("Invalid image name");
+  }
+  if (!IMAGE_MIME_BY_EXT[path.extname(name).toLowerCase()]) {
+    throw new Error("Unsupported image type");
+  }
+  return name;
+}
+
+async function collectBookImages(book: BookRecord): Promise<BookImageInfo[]> {
+  const imagesDir = path.join(bookDir(book.id), "images");
+  let entries;
+  try {
+    entries = await fs.readdir(imagesDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const translated = new Set(book.translatedImages ?? []);
+  const skipped = new Set(book.skippedImages ?? []);
+  const images: BookImageInfo[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const mime = IMAGE_MIME_BY_EXT[path.extname(entry.name).toLowerCase()];
+    if (!mime) continue;
+    const stat = await fs.stat(path.join(imagesDir, entry.name)).catch(() => null);
+    if (!stat) continue;
+    images.push({
+      name: entry.name,
+      path: `${VFS_ROOT}/${book.id}/images/${entry.name}`,
+      url: `/api/books/${book.id}/images/${encodeURIComponent(entry.name)}`,
+      size: stat.size,
+      mime,
+      translated: translated.has(entry.name),
+      skipped: skipped.has(entry.name),
+    });
+  }
+  return images.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export function imageTranslationPrompt(book: BookRecord, name: string): string {
+  return [
+    `请直接查看这张书籍插图（bookId: ${book.id}，文件: ${name}），不要使用 OCR 工具。`,
+    "1. 识别图中所有外文文字（如韩文、英文、俄文等），结合书籍主题翻译为自然流畅的简体中文。",
+    "2. 重建整张图片：保持原图的版式、配色、字体风格、图表结构、插画与装饰元素，只把外文文字替换为中文；数字、“PART 01”等编号保留。",
+    "3. 用图像编辑/生成工具重建图片后，把结果以 PNG/JPEG/WebP 的 base64 传给 save_book_image 的 image_base64；也可以生成完整 SVG（需包含 width、height、viewBox，中文文字使用 font-family=\"Noto Sans SC\"，不要引用外部资源）传给 svg。",
+    "4. 如果图片没有外文文字或已经是中文，调用 save_book_image 并传 mark_skipped: true。",
+    "5. 不要修改图片文件名和图片占位路径；图片保存后会自动覆盖阅读器使用的原图（原图会备份到 images/original/）。",
+    `6. 处理完继续下一张，直到 get_translation_job 返回的 pendingImages 为空。`,
+  ].join("\n");
+}
+
+export async function listBookImages(bookIdInput: string): Promise<{
+  book: BookRecord;
+  images: BookImageInfo[];
+  pendingImages: string[];
+  imagePrompt: string;
+}> {
+  const bookId = validateBookId(String(bookIdInput || "").trim());
+  const book = await readBookRecord(bookId);
+  if (!book) throw new Error("Book not found");
+  const images = await collectBookImages(book);
+  const pendingImages = images
+    .filter((image) => !image.translated && !image.skipped)
+    .map((image) => image.name);
+  return {
+    book,
+    images,
+    pendingImages,
+    imagePrompt: imageTranslationPrompt(book, "<image-name>"),
+  };
+}
+
+export async function getBookImage(
+  bookIdInput: string,
+  imageNameInput: string,
+): Promise<{
+  book: BookRecord;
+  name: string;
+  filePath: string;
+  data: Buffer;
+  mime: string;
+  url: string;
+  translated: boolean;
+  skipped: boolean;
+  prompt: string;
+}> {
+  const bookId = validateBookId(String(bookIdInput || "").trim());
+  const name = validateImageName(imageNameInput);
+  const book = await readBookRecord(bookId);
+  if (!book) throw new Error("Book not found");
+  const filePath = path.join(bookDir(bookId), "images", name);
+  let data: Buffer;
+  try {
+    data = await fs.readFile(filePath);
+  } catch {
+    throw new Error(`Image not found: ${name}`);
+  }
+  return {
+    book,
+    name,
+    filePath,
+    data,
+    mime: IMAGE_MIME_BY_EXT[path.extname(name).toLowerCase()] || "application/octet-stream",
+    url: `/api/books/${bookId}/images/${encodeURIComponent(name)}`,
+    translated: (book.translatedImages ?? []).includes(name),
+    skipped: (book.skippedImages ?? []).includes(name),
+    prompt: imageTranslationPrompt(book, name),
+  };
+}
+
+function detectImageMime(data: Buffer): string | null {
+  if (data.length >= 8 && data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+    return "image/png";
+  }
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    data.length >= 12 &&
+    data.subarray(0, 4).toString("ascii") === "RIFF" &&
+    data.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  if (data.length >= 6 && data.subarray(0, 4).toString("ascii") === "GIF8") {
+    return "image/gif";
+  }
+  return null;
+}
+
+let chineseFontsRegistered = false;
+
+async function renderRebuiltImage(
+  input: { svg?: string; imageBase64?: string },
+  ext: string,
+): Promise<Buffer> {
+  const { createCanvas, loadImage, GlobalFonts } = await import("@napi-rs/canvas");
+  let source: Buffer;
+  let fromSvg = false;
+  if (typeof input.svg === "string" && input.svg.trim()) {
+    source = Buffer.from(input.svg, "utf8");
+    fromSvg = true;
+  } else {
+    const raw = String(input.imageBase64 ?? "")
+      .replace(/^data:[^;]+;base64,/, "")
+      .trim();
+    if (!raw) throw new Error("Provide 'image_base64' or 'svg' for the rebuilt image");
+    source = Buffer.from(raw, "base64");
+    if (source.length < 16) throw new Error("Invalid base64 image data");
+    if (!detectImageMime(source)) {
+      throw new Error("Unsupported rebuilt image data; expected PNG, JPEG, WebP or GIF");
+    }
+  }
+
+  const expectedMime = IMAGE_MIME_BY_EXT[ext];
+  if (!fromSvg && detectImageMime(source) === expectedMime) {
+    return source;
+  }
+
+  if (!chineseFontsRegistered) {
+    for (const file of ["NotoSansSC-Regular.otf", "NotoSansSC-Bold.otf"]) {
+      const fontPath = path.resolve(process.cwd(), "assets", "fonts", file);
+      try {
+        await fs.access(fontPath);
+        GlobalFonts.registerFromPath(fontPath, "Noto Sans SC");
+      } catch {
+        // Font files are optional when the model returns a raster image.
+      }
+    }
+    chineseFontsRegistered = true;
+  }
+
+  const image = await loadImage(source);
+  if (!image.width || !image.height) throw new Error("Rebuilt image has invalid dimensions");
+  if (image.width > 8192 || image.height > 8192) {
+    throw new Error("Rebuilt image is too large (max 8192px per side)");
+  }
+  const canvas = createCanvas(image.width, image.height);
+  const ctx = canvas.getContext("2d");
+  const targetExt = ext === ".jpeg" ? ".jpg" : ext;
+  if (targetExt !== ".png" && targetExt !== ".webp") {
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  ctx.drawImage(image, 0, 0);
+  if (targetExt === ".png") return canvas.toBuffer("image/png");
+  if (targetExt === ".webp") return canvas.toBuffer("image/webp", 92);
+  return canvas.toBuffer("image/jpeg", 92);
+}
+
+export interface SaveBookImageInput {
+  bookId: string;
+  name: string;
+  imageBase64?: string;
+  svg?: string;
+  markSkipped?: boolean;
+}
+
+export async function saveBookImage(input: SaveBookImageInput): Promise<{
+  book: BookRecord;
+  image: BookImageInfo;
+  pendingImages: string[];
+}> {
+  const bookId = validateBookId(String(input.bookId || "").trim());
+  const name = validateImageName(input.name);
+  return withBookLock(bookId, async () => {
+    if (cancelledBookIds.has(bookId)) throw new Error("Book was deleted");
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+    const imagesDir = path.join(bookDir(bookId), "images");
+    const targetPath = path.join(imagesDir, name);
+    try {
+      await fs.access(targetPath);
+    } catch {
+      throw new Error(`Image not found: ${name}`);
+    }
+    const originalPath = path.join(imagesDir, "original", name);
+    if (input.markSkipped) {
+      book.skippedImages = Array.from(new Set([...(book.skippedImages ?? []), name]));
+      book.translatedImages = (book.translatedImages ?? []).filter((item) => item !== name);
+    } else {
+      const ext = path.extname(name).toLowerCase();
+      const output = await renderRebuiltImage(
+        { svg: input.svg, imageBase64: input.imageBase64 },
+        ext,
+      );
+      await fs.mkdir(path.dirname(originalPath), { recursive: true });
+      try {
+        await fs.access(originalPath);
+      } catch {
+        await fs.copyFile(targetPath, originalPath);
+      }
+      const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+      await fs.writeFile(tmpPath, output);
+      await fs.rename(tmpPath, targetPath);
+      book.translatedImages = Array.from(new Set([...(book.translatedImages ?? []), name]));
+      book.skippedImages = (book.skippedImages ?? []).filter((item) => item !== name);
+    }
+    book.updatedAt = new Date().toISOString();
+    await writeJson(path.join(bookDir(bookId), "book.json"), book);
+    const images = await collectBookImages(book);
+    const image = images.find((item) => item.name === name);
+    if (!image) throw new Error(`Image not found: ${name}`);
+    return {
+      book,
+      image,
+      pendingImages: images
+        .filter((item) => !item.translated && !item.skipped)
+        .map((item) => item.name),
+    };
+  });
+}
+
+export interface UpdateBookTitlesInput {
+  bookId: string;
+  titleZh?: string;
+  titles?: Array<{ chapter: number | string; title: string }>;
+}
+
+export async function updateBookTitles(
+  input: UpdateBookTitlesInput,
+): Promise<BookRecord> {
+  const bookId = validateBookId(String(input.bookId || "").trim());
+  return withBookLock(bookId, async () => {
+    if (cancelledBookIds.has(bookId)) throw new Error("Book was deleted");
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+
+    const titleZh = String(input.titleZh ?? "").trim();
+    if (titleZh) book.titleZh = titleZh;
+
+    const titles = Array.isArray(input.titles) ? input.titles : [];
+    let updated = 0;
+    for (const item of titles) {
+      const rawChapter = String(item?.chapter ?? "").trim();
+      const title = String(item?.title ?? "").trim();
+      if (!rawChapter || !title) continue;
+      const numeric = Number(rawChapter);
+      const chapter = Number.isFinite(numeric)
+        ? book.chapters.find(
+            (c) => c.index === numeric || c.id === rawChapter.padStart(4, "0"),
+          )
+        : book.chapters.find((c) => c.id === rawChapter);
+      if (!chapter) throw new Error(`Chapter not found: ${rawChapter}`);
+      chapter.title = title;
+      updated += 1;
+    }
+
+    if (!titleZh && updated === 0) {
+      throw new Error("Provide 'titleZh' and/or 'titles' to update");
+    }
+
+    book.updatedAt = new Date().toISOString();
+    await writeTocAndReadme(book);
+    await writeJson(path.join(bookDir(bookId), "book.json"), book);
+    return book;
+  });
+}
+
+export async function translateBook(
+  idOrName: string,
+  options: { force?: boolean } = {},
+): Promise<BookRecord> {
+  const upload = await resolveUpload(idOrName);
+  if (!upload) throw new Error("Upload not found");
+  const id = upload.id;
+
+  const existingFlight = inFlight.get(id);
+  if (existingFlight) return existingFlight;
+  cancelledBookIds.delete(id);
+
+  const task = (async (): Promise<BookRecord> => {
+    const assertNotCancelled = () => {
+      if (cancelledBookIds.has(id)) throw new Error("Upload was deleted");
+    };
+    assertNotCancelled();
+    const existing = await readBookRecord(id);
+    if (!options.force && existing?.status === "done") return existing;
+
+    if (
+      !options.force &&
+      existing &&
+      existing.totalDocuments > 0 &&
+      (existing.status === "translating" || existing.status === "error")
+    ) {
+      const pending = pendingChapterIndexes(existing);
+      if (pending.length === 0) {
+        existing.status = "done";
+        existing.progress = 100;
+        existing.message = "翻译完成";
+        existing.currentBatch = [];
+        existing.updatedAt = new Date().toISOString();
+        await writeTocAndReadme(existing);
+        await writeJson(path.join(bookDir(id), "book.json"), existing);
+        return existing;
+      }
+      const active = existing.currentBatch ?? [];
+      const batch = active.some((idx) => pending.includes(idx))
+        ? active.filter((idx) => pending.includes(idx))
+        : pickBatch(existing);
+      existing.status = "translating";
+      existing.currentBatch = batch;
+      existing.progress = Math.min(
+        94,
+        Math.round((existing.translatedDocuments / (existing.chapters.length || 1)) * 94),
+      );
+      existing.message = autoDispatchBatches()
+        ? `已通知大模型继续翻译（${existing.translatedDocuments}/${existing.chapters.length} 章）…`
+        : `等待大模型通过 MCP 继续翻译（${existing.translatedDocuments}/${existing.chapters.length} 章）…`;
+      existing.updatedAt = new Date().toISOString();
+      await writeJson(path.join(bookDir(id), "book.json"), existing);
+      if (autoDispatchBatches()) {
+        const notified = await notifyTranslationBatch(existing, batch).catch((error) => {
+          console.error("[webhook] book.translate_requested", error);
+          return false;
+        });
+        if (!notified) {
+          return markTranslationNotifyError(
+            existing,
+            isWebhookConfigured()
+              ? "通知大模型翻译失败，请检查 Webhook 后重试"
+              : "未配置翻译 Webhook（LIBREGET_NOTIFY_WEBHOOK）",
+          );
+        }
+      }
+      return existing;
+    }
+
+    if (!isTranslatableExtension(upload.extension)) {
+      throw new Error("Only EPUB and PDF books can be translated right now");
+    }
+
+    const sourceType: "epub" | "pdf" =
+      upload.extension.toLowerCase() === ".pdf" ? "pdf" : "epub";
+    const now = new Date().toISOString();
+    const fallbackTitle = stripBookExtension(upload.name);
+    const targetDir = bookDir(id);
+    await fs.rm(targetDir, { recursive: true, force: true });
+    await fs.mkdir(path.join(targetDir, "chapters"), { recursive: true });
+    await fs.mkdir(path.join(targetDir, "source"), { recursive: true });
+    await fs.mkdir(path.join(targetDir, "images"), { recursive: true });
+
+    const preparing: BookRecord = {
+      id,
+      uploadId: upload.id,
+      sourceName: upload.name,
+      title: fallbackTitle,
+      titleZh: fallbackTitle,
+      targetLang: "zh-CN",
+      status: "translating",
+      progress: 0,
+      message: sourceType === "pdf" ? "正在解析 PDF 原文…" : "正在解析 EPUB 原文…",
+      totalDocuments: 0,
+      translatedDocuments: 0,
+      createdAt: now,
+      updatedAt: now,
+      translationMode: "model",
+      sourceType,
+      chapters: [],
+    };
+    await writeJson(path.join(targetDir, "book.json"), preparing);
+
+    let extracted: ExtractedBook;
+    try {
+      extracted = await extractBook(upload);
+      assertNotCancelled();
+      if (extracted.documents.length === 0) {
+        throw new Error(
+          sourceType === "pdf"
+            ? "PDF 中没有可提取的文本（可能是扫描版）"
+            : "EPUB 中没有可翻译的章节",
+        );
+      }
+    } catch (error) {
+      if (cancelledBookIds.has(id)) throw error;
+      const failed: BookRecord = {
+        ...preparing,
+        status: "error",
+        progress: 0,
+        message: error instanceof Error ? error.message : String(error),
+        updatedAt: new Date().toISOString(),
+      };
+      await writeJson(path.join(targetDir, "book.json"), failed);
+      await notifyWebhook("book.failed", {
+        bookId: failed.id,
+        uploadId: failed.uploadId,
+        title: failed.title,
+        sourceType,
+        error: failed.message,
+      }).catch((notifyError) => console.error("[webhook] book.failed", notifyError));
+      throw error;
+    }
+
+    for (const image of extracted.images ?? []) {
+      await fs.writeFile(path.join(targetDir, "images", image.id), image.data);
+    }
+
+    const chapters: ChapterRecord[] = [];
+    for (let docIndex = 0; docIndex < extracted.documents.length; docIndex += 1) {
+      const doc = extracted.documents[docIndex];
+      const chapterId = String(docIndex + 1).padStart(4, "0");
+      const sourceFile = `source/${chapterId}.md`;
+      await fs.writeFile(path.join(targetDir, sourceFile), sourceMarkdownFromDoc(doc), "utf8");
+      const headingText = doc.blocks.find((block) => block.kind === "heading")?.text;
+      const firstText = doc.blocks[0]?.text ?? `Chapter ${docIndex + 1}`;
+      let sourceTitle = (headingText || firstText)
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 120);
+      if (!headingText && doc.pageNumber) {
+        sourceTitle = `第 ${doc.pageNumber} 页 · ${sourceTitle}`.slice(0, 120);
+      }
+      if (doc.parts && doc.parts > 1) {
+        sourceTitle = `${sourceTitle} (${doc.part}/${doc.parts})`.slice(0, 140);
+      }
+      chapters.push({
+        id: chapterId,
+        index: docIndex + 1,
+        title: sourceTitle || `Chapter ${docIndex + 1}`,
+        sourceTitle,
+        sourceFile,
+        file: `chapters/${chapterId}.md`,
+        charCount: 0,
+        status: "pending",
+      });
+    }
+
+    assertNotCancelled();
+    let coverFile: string | undefined;
+    let coverMime: string | undefined;
+    if (extracted.cover) {
+      coverFile = `cover.${extracted.cover.ext}`;
+      coverMime = extracted.cover.mime;
+      await fs.writeFile(path.join(targetDir, coverFile), extracted.cover.data);
+    }
+
+    const title = extracted.title || fallbackTitle;
+    const initial: BookRecord = {
+      ...preparing,
+      title,
+      titleZh: title,
+      author: extracted.author,
+      sourceLang: extracted.language,
+      coverFile,
+      coverMime,
+      status: "translating",
+      progress: 0,
+      message: autoDispatchBatches()
+        ? `已通知大模型翻译（0/${chapters.length} 章）…`
+        : `等待大模型通过 MCP 翻译（0/${chapters.length} 章）…`,
+      totalDocuments: chapters.length,
+      translatedDocuments: 0,
+      updatedAt: new Date().toISOString(),
+      chapters,
+    };
+    const batch = pickBatch(initial);
+    initial.currentBatch = batch;
+    await writeJson(path.join(targetDir, "book.json"), initial);
+    await writeTocAndReadme(initial);
+
+    if (autoDispatchBatches()) {
+      const notified = await notifyTranslationBatch(initial, batch).catch((error) => {
+        console.error("[webhook] book.translate_requested", error);
+        return false;
+      });
+      if (!notified) {
+        return markTranslationNotifyError(
+          initial,
+          isWebhookConfigured()
+            ? "通知大模型翻译失败，请检查 Webhook 后重试"
+            : "未配置翻译 Webhook（LIBREGET_NOTIFY_WEBHOOK）",
+        );
+      }
+    }
+    return initial;
+  })();
+
+  inFlight.set(id, task);
+  try {
+    return await task;
+  } finally {
+    inFlight.delete(id);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Virtual filesystem                                                  */
+/* ------------------------------------------------------------------ */
+
+const VFS_ROOT = "/library";
+
+function normalizeVfsPath(input: string): string {
+  const raw = String(input || VFS_ROOT).trim() || VFS_ROOT;
+  const cleaned = path.posix.normalize(raw.startsWith("/") ? raw : `/${raw}`);
+  if (cleaned === "/" || cleaned === VFS_ROOT) return VFS_ROOT;
+  if (!cleaned.startsWith(`${VFS_ROOT}/`)) {
+    throw new Error("Path must be inside /library");
+  }
+  return cleaned.replace(/\/+$/, "");
+}
+
+export async function listVfs(inputPath = VFS_ROOT): Promise<{
+  path: string;
+  entries: VfsEntry[];
+}> {
+  const vfsPath = normalizeVfsPath(inputPath);
+  const parts = vfsPath.split("/").filter(Boolean); // ["library", ...]
+  const segments = parts.slice(1);
+
+  if (segments.length === 0) {
+    const books = await listBooks();
+    return {
+      path: VFS_ROOT,
+      entries: books.map((book) => ({
+        name: book.id,
+        displayName: `${book.titleZh}（${book.status === "done" ? `${book.chapters.length} 章` : book.status === "translating" ? `翻译中 ${book.progress}%` : "翻译失败"}）`,
+        path: `${VFS_ROOT}/${book.id}`,
+        type: "directory",
+        bookId: book.id,
+      })),
+    };
+  }
+
+  if (segments.length === 1) {
+    const bookId = validateBookId(segments[0]);
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+    let imageNames: string[] = [];
+    try {
+      imageNames = (await fs.readdir(path.join(bookDir(bookId), "images"))).filter((name) =>
+        Boolean(IMAGE_MIME_BY_EXT[path.extname(name).toLowerCase()]),
+      );
+    } catch {
+      imageNames = [];
+    }
+    const entries: VfsEntry[] = [
+      {
+        name: "chapters",
+        displayName: `章节（${book.chapters.length}）`,
+        path: `${VFS_ROOT}/${bookId}/chapters`,
+        type: "directory",
+        bookId,
+      },
+      {
+        name: "source",
+        displayName: `原文（${book.chapters.length}）`,
+        path: `${VFS_ROOT}/${bookId}/source`,
+        type: "directory",
+        bookId,
+      },
+      ...(imageNames.length > 0
+        ? [
+            {
+              name: "images",
+              displayName: `图片（${imageNames.length}）`,
+              path: `${VFS_ROOT}/${bookId}/images`,
+              type: "directory" as const,
+              bookId,
+            },
+          ]
+        : []),
+      {
+        name: "toc.md",
+        displayName: "目录.md",
+        path: `${VFS_ROOT}/${bookId}/toc.md`,
+        type: "file",
+        mime: "text/markdown; charset=utf-8",
+        bookId,
+      },
+      {
+        name: "README.md",
+        displayName: "简介.md",
+        path: `${VFS_ROOT}/${bookId}/README.md`,
+        type: "file",
+        mime: "text/markdown; charset=utf-8",
+        bookId,
+      },
+      {
+        name: "book.json",
+        displayName: "book.json",
+        path: `${VFS_ROOT}/${bookId}/book.json`,
+        type: "file",
+        mime: "application/json; charset=utf-8",
+        bookId,
+      },
+    ];
+    return { path: vfsPath, entries };
+  }
+
+  if (segments.length === 2 && segments[1] === "images") {
+    const bookId = validateBookId(segments[0]);
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+    const imageNames = await fs
+      .readdir(path.join(bookDir(bookId), "images"))
+      .catch(() => [] as string[]);
+    const entries: VfsEntry[] = [];
+    for (const name of imageNames.sort()) {
+      const mime = IMAGE_MIME_BY_EXT[path.extname(name).toLowerCase()];
+      if (!mime) continue;
+      const stat = await fs.stat(path.join(bookDir(bookId), "images", name)).catch(() => null);
+      entries.push({
+        name,
+        displayName: name,
+        path: `${VFS_ROOT}/${bookId}/images/${name}`,
+        type: "file",
+        size: stat?.size,
+        mime,
+        bookId,
+      });
+    }
+    return { path: vfsPath, entries };
+  }
+
+  if (segments.length === 2 && segments[1] === "chapters") {
+    const bookId = validateBookId(segments[0]);
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+    return {
+      path: vfsPath,
+      entries: book.chapters.map((chapter) => ({
+        name: `${chapter.id}.md`,
+        displayName: `${chapter.title}.md`,
+        path: `${VFS_ROOT}/${bookId}/chapters/${chapter.id}.md`,
+        type: "file",
+        size: chapter.charCount,
+        mime: "text/markdown; charset=utf-8",
+        bookId,
+        chapterId: chapter.id,
+      })),
+    };
+  }
+
+  if (segments.length === 2 && segments[1] === "source") {
+    const bookId = validateBookId(segments[0]);
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+    return {
+      path: vfsPath,
+      entries: book.chapters.map((chapter) => ({
+        name: `${chapter.id}.md`,
+        displayName: `${chapter.sourceTitle || chapter.title}.md`,
+        path: `${VFS_ROOT}/${bookId}/source/${chapter.id}.md`,
+        type: "file",
+        mime: "text/markdown; charset=utf-8",
+        bookId,
+        chapterId: chapter.id,
+      })),
+    };
+  }
+
+  throw new Error("Not a directory");
+}
+
+export async function readVfsFile(inputPath: string): Promise<{
+  path: string;
+  name: string;
+  displayName: string;
+  mime: string;
+  content: string;
+  bookId: string;
+  chapterId?: string;
+  chapterTitle?: string;
+}> {
+  const vfsPath = normalizeVfsPath(inputPath);
+  const segments = vfsPath.split("/").filter(Boolean).slice(1);
+  if (segments.length < 2) throw new Error("Not a file path");
+  const bookId = validateBookId(segments[0]);
+  const book = await readBookRecord(bookId);
+  if (!book) throw new Error("Book not found");
+
+  if (segments.length === 2 && ["toc.md", "README.md", "book.json"].includes(segments[1])) {
+    const fileName = segments[1];
+    const content = await fs.readFile(path.join(bookDir(bookId), fileName), "utf8");
+    return {
+      path: vfsPath,
+      name: fileName,
+      displayName: fileName === "toc.md" ? "目录.md" : fileName === "README.md" ? "简介.md" : "book.json",
+      mime: fileName === "book.json" ? "application/json; charset=utf-8" : "text/markdown; charset=utf-8",
+      content,
+      bookId,
+    };
+  }
+
+  if (segments.length === 3 && segments[1] === "chapters") {
+    const match = /^(\d+)\.md$/.exec(segments[2]);
+    if (!match) throw new Error("Chapter not found");
+    const chapterId = match[1].padStart(4, "0");
+    const chapter = book.chapters.find((c) => c.id === chapterId);
+    if (!chapter) throw new Error("Chapter not found");
+    const content = await fs.readFile(path.join(bookDir(bookId), chapter.file), "utf8");
+    return {
+      path: vfsPath,
+      name: `${chapter.id}.md`,
+      displayName: `${chapter.title}.md`,
+      mime: "text/markdown; charset=utf-8",
+      content,
+      bookId,
+      chapterId: chapter.id,
+      chapterTitle: chapter.title,
+    };
+  }
+
+  if (segments.length === 3 && segments[1] === "source") {
+    const match = /^(\d+)\.md$/.exec(segments[2]);
+    if (!match) throw new Error("Source chapter not found");
+    const chapterId = match[1].padStart(4, "0");
+    const chapter = book.chapters.find((c) => c.id === chapterId);
+    if (!chapter) throw new Error("Source chapter not found");
+    const sourceFile = chapter.sourceFile || `source/${chapter.id}.md`;
+    const content = await fs.readFile(path.join(bookDir(bookId), sourceFile), "utf8");
+    return {
+      path: vfsPath,
+      name: `${chapter.id}.md`,
+      displayName: `${chapter.sourceTitle || chapter.title}.md`,
+      mime: "text/markdown; charset=utf-8",
+      content,
+      bookId,
+      chapterId: chapter.id,
+      chapterTitle: chapter.sourceTitle || chapter.title,
+    };
+  }
+
+  throw new Error("File not found");
+}

@@ -1,0 +1,2354 @@
+"use client";
+
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
+import {
+  AlertCircle,
+  ArrowLeft,
+  ArrowRight,
+  BookOpen,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Code2,
+  Copy,
+  Download,
+  ExternalLink,
+  FileAudio,
+  FileText,
+  FileVideo,
+  Film,
+  FolderOpen,
+  Image as ImageIcon,
+  Languages,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Minus,
+  Plus,
+  RefreshCw,
+  Sparkles,
+  Trash2,
+  Type,
+  Upload,
+  X,
+} from "lucide-react";
+
+import { CodeBlock } from "@/components/ui/code-block";
+import { HaloBadge } from "@/components/ui/halo-badge";
+import { HaloButton } from "@/components/ui/halo-button";
+import { HaloProgress } from "@/components/ui/halo-progress";
+import { PolishedToaster, showPolishedToast } from "@/components/ui/halo-toast";
+import { cn } from "@/lib/utils";
+
+/* ------------------------------------------------------------------ */
+/* Types                                                               */
+/* ------------------------------------------------------------------ */
+
+interface HealthInfo {
+  ok: boolean;
+  service?: string;
+  error?: string;
+}
+
+interface UploadRecord {
+  id: string;
+  name: string;
+  storedName: string;
+  size: number;
+  mime: string;
+  uploadedAt: string;
+  extension: string;
+}
+
+interface ChapterRecord {
+  id: string;
+  index: number;
+  title: string;
+  sourceTitle?: string;
+  file: string;
+  charCount: number;
+  status?: "pending" | "done";
+}
+
+interface BookRecord {
+  id: string;
+  uploadId: string;
+  sourceName: string;
+  title: string;
+  titleZh: string;
+  author?: string;
+  sourceLang?: string;
+  targetLang: string;
+  status: "translating" | "done" | "error";
+  progress: number;
+  message?: string;
+  totalDocuments: number;
+  translatedDocuments: number;
+  createdAt: string;
+  updatedAt: string;
+  chapters: ChapterRecord[];
+}
+
+interface VfsEntry {
+  name: string;
+  displayName: string;
+  path: string;
+  type: "directory" | "file";
+  size?: number;
+  mime?: string;
+  bookId?: string;
+  chapterId?: string;
+}
+
+interface VfsFile {
+  path: string;
+  name: string;
+  displayName: string;
+  mime: string;
+  content: string;
+  bookId: string;
+  chapterId?: string;
+  chapterTitle?: string;
+}
+
+interface ReaderHistoryEntry {
+  kind: "dir" | "file";
+  path: string;
+}
+
+type ReaderFontKey = "sans" | "serif" | "wenkai" | "system";
+
+const READER_FONTS: Record<ReaderFontKey, { label: string; stack: string }> = {
+  sans: {
+    label: "思源黑体",
+    stack: '"Noto Sans SC Variable", "PingFang SC", "Microsoft YaHei", sans-serif',
+  },
+  serif: {
+    label: "思源宋体",
+    stack: '"Noto Serif SC Variable", "Songti SC", "SimSun", serif',
+  },
+  wenkai: {
+    label: "霞鹜文楷",
+    stack: '"LXGW WenKai", "KaiTi", "STKaiti", serif',
+  },
+  system: {
+    label: "系统默认",
+    stack: 'ui-sans-serif, system-ui, "PingFang SC", "Microsoft YaHei", sans-serif',
+  },
+};
+
+const READER_FONT_STORAGE_KEY = "libreget-reader-font";
+const READER_FONT_SIZE_STORAGE_KEY = "libreget-reader-font-size";
+const READER_FONT_SIZE_MIN = 13;
+const READER_FONT_SIZE_MAX = 24;
+const PROGRESS_MINIMIZED_STORAGE_KEY = "libreget-progress-minimized";
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function api<T>(url: string, init?: RequestInit): Promise<T> {
+  const isFormData =
+    typeof FormData !== "undefined" && init?.body instanceof FormData;
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      ...(isFormData ? {} : { "Content-Type": "application/json" }),
+      ...(init?.headers ?? {}),
+    },
+  });
+  const data = (await res.json().catch(() => null)) as
+    | (T & { ok?: boolean; error?: string })
+    | null;
+  if (!res.ok || !data || data.ok === false) {
+    throw new Error(data?.error ?? `请求失败（HTTP ${res.status}）`);
+  }
+  return data as T;
+}
+
+function formatBytes(n?: number | null): string {
+  if (n == null || !Number.isFinite(n) || n <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const i = Math.min(
+    units.length - 1,
+    Math.floor(Math.log(n) / Math.log(1024)),
+  );
+  return `${(n / 1024 ** i).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function formatTime(iso?: string): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+function pathResolveVirtual(baseDir: string, target: string): string {
+  const parts = `${baseDir}/${target}`.split("/").filter(Boolean);
+  const resolved: string[] = [];
+  for (const part of parts) {
+    if (part === ".") continue;
+    if (part === "..") resolved.pop();
+    else resolved.push(part);
+  }
+  return `/${resolved.join("/")}`;
+}
+function fileIcon(name: string): ReactNode {
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  if (["mp4", "mkv", "webm", "mov", "avi", "flv"].includes(ext)) {
+    return <FileVideo className="size-5" />;
+  }
+  if (["mp3", "m4a", "opus", "wav", "flac", "ogg", "aac"].includes(ext)) {
+    return <FileAudio className="size-5" />;
+  }
+  if (["jpg", "jpeg", "png", "webp", "gif", "avif"].includes(ext)) {
+    return <ImageIcon className="size-5" />;
+  }
+  if (["vtt", "srt", "txt", "json", "ass", "md", "epub", "pdf"].includes(ext)) {
+    return <FileText className="size-5" />;
+  }
+  return <Film className="size-5" />;
+}
+function renderInlineMarkdown(
+  text: string,
+  onNavigate?: (target: string) => void,
+): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  const pattern = /\[([^\]]+)\]\(([^)]+)\)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index));
+    }
+    const label = match[1];
+    const target = match[2];
+    if (onNavigate && !/^https?:\/\//i.test(target)) {
+      nodes.push(
+        <button
+          key={`${match.index}-${target}`}
+          type="button"
+          onClick={() => onNavigate(target)}
+          className="cursor-pointer text-left font-medium text-primary underline decoration-primary/30 underline-offset-4 transition-colors hover:decoration-primary"
+        >
+          {label}
+        </button>,
+      );
+    } else {
+      nodes.push(
+        <a
+          key={`${match.index}-${target}`}
+          href={target}
+          target="_blank"
+          rel="noreferrer"
+          className="font-medium text-primary underline decoration-primary/30 underline-offset-4"
+        >
+          {label}
+        </a>,
+      );
+    }
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < text.length) nodes.push(text.slice(lastIndex));
+  return nodes;
+}
+
+function ReaderImage({ src, alt }: { src: string; alt: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return (
+      <div className="my-4 flex w-full flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border/70 bg-card/40 px-6 py-8 text-center">
+        <ImageIcon className="size-6 text-muted-foreground" />
+        <p className="text-xs text-muted-foreground">[图片占位] {alt || "插图"}</p>
+      </div>
+    );
+  }
+  return (
+    <figure className="my-4 flex flex-col items-center gap-2">
+      <img
+        src={src}
+        alt={alt || "插图"}
+        loading="lazy"
+        onError={() => setFailed(true)}
+        className="max-h-[70vh] w-auto max-w-full rounded-xl border border-border/70 bg-card/40 object-contain shadow-sm"
+      />
+      {alt ? <figcaption className="text-xs text-muted-foreground">{alt}</figcaption> : null}
+    </figure>
+  );
+}
+
+function MarkdownView({
+  content,
+  bookId,
+  onNavigate,
+}: {
+  content: string;
+  bookId?: string;
+  onNavigate?: (target: string) => void;
+}) {
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const blocks: ReactNode[] = [];
+  let key = 0;
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    if (!line.trim()) continue;
+    key += 1;
+    const imageMatch = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(line.trim());
+    if (imageMatch) {
+      const [, alt, target] = imageMatch;
+      const fileName = target.split("/").pop() || "";
+      const isDirect = /^(https?:|data:|\/)/i.test(target);
+      const src = isDirect
+        ? target
+        : bookId
+          ? `/api/books/${bookId}/images/${encodeURIComponent(fileName)}`
+          : target;
+      blocks.push(<ReaderImage key={key} src={src} alt={alt} />);
+    } else if (line.startsWith("### ")) {
+      blocks.push(
+        <h3 key={key} className="pt-2 text-base font-semibold tracking-tight text-foreground">
+          {renderInlineMarkdown(line.slice(4), onNavigate)}
+        </h3>,
+      );
+    } else if (line.startsWith("## ")) {
+      blocks.push(
+        <h2 key={key} className="pt-3 text-lg font-semibold tracking-tight text-foreground">
+          {renderInlineMarkdown(line.slice(3), onNavigate)}
+        </h2>,
+      );
+    } else if (line.startsWith("# ")) {
+      blocks.push(
+        <h1 key={key} className="text-2xl font-semibold tracking-tight text-balance text-foreground">
+          {renderInlineMarkdown(line.slice(2), onNavigate)}
+        </h1>,
+      );
+    } else if (line.startsWith("> ")) {
+      blocks.push(
+        <blockquote
+          key={key}
+          className="rounded-r-xl border-l-2 border-emerald-300 bg-emerald-50/60 px-4 py-2 text-sm text-muted-foreground"
+        >
+          {renderInlineMarkdown(line.slice(2), onNavigate)}
+        </blockquote>,
+      );
+    } else if (line.startsWith("- ")) {
+      blocks.push(
+        <p key={key} className="flex gap-2 text-sm leading-7 text-foreground/90">
+          <span className="mt-2.5 size-1.5 shrink-0 rounded-full bg-emerald-400" />
+          <span>{renderInlineMarkdown(line.slice(2), onNavigate)}</span>
+        </p>,
+      );
+    } else {
+      blocks.push(
+        <p key={key} className="text-[15px] leading-8 text-foreground/90">
+          {renderInlineMarkdown(line, onNavigate)}
+        </p>,
+      );
+    }
+  }
+  return <div className="space-y-3.5">{blocks}</div>;
+}
+/* ------------------------------------------------------------------ */
+/* Small building blocks                                               */
+/* ------------------------------------------------------------------ */
+function EmptyState({
+  icon,
+  title,
+  description,
+}: {
+  icon: ReactNode;
+  title: string;
+  description: string;
+}) {
+  return (
+    <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-border/70 bg-card/25 px-6 py-14 text-center">
+      <div className="flex size-12 items-center justify-center rounded-2xl border border-border/70 bg-card/60 text-muted-foreground">
+        {icon}
+      </div>
+      <div className="space-y-1">
+        <p className="text-sm font-medium text-foreground">{title}</p>
+        <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
+          {description}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Main app                                                            */
+/* ------------------------------------------------------------------ */
+
+export default function ShuyiApp() {
+  const [health, setHealth] = useState<HealthInfo | null>(null);
+
+  // Uploads & MCP
+  const [uploads, setUploads] = useState<UploadRecord[]>([]);
+  const [uploadsLoading, setUploadsLoading] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
+  const [mcpDialogOpen, setMcpDialogOpen] = useState(false);
+  const [origin, setOrigin] = useState("");
+  const [copiedMcp, setCopiedMcp] = useState(false);
+  const uploadInputRef = useRef<HTMLInputElement>(null);
+
+  // Translated books & virtual library
+  const [books, setBooks] = useState<BookRecord[]>([]);
+  const [booksLoading, setBooksLoading] = useState(false);
+  const [booksLoadedOnce, setBooksLoadedOnce] = useState(false);
+  const [translatingIds, setTranslatingIds] = useState<Record<string, boolean>>({});
+  const [vfsPath, setVfsPath] = useState("/library");
+  const [vfsEntries, setVfsEntries] = useState<VfsEntry[]>([]);
+  const [vfsLoading, setVfsLoading] = useState(false);
+  const [vfsError, setVfsError] = useState<string | null>(null);
+  const [activeFile, setActiveFile] = useState<VfsFile | null>(null);
+  const [fileLoading, setFileLoading] = useState(false);
+  const [copiedVfsPath, setCopiedVfsPath] = useState(false);
+  const autoOpenedBookRef = useRef(false);
+  const vfsPathRef = useRef("/library");
+  const historyRef = useRef<ReaderHistoryEntry[]>([]);
+  const historyIndexRef = useRef(-1);
+  const [historyIndex, setHistoryIndex] = useState(-1);
+  const [historyCount, setHistoryCount] = useState(0);
+  const [readerFullscreen, setReaderFullscreen] = useState(false);
+  const [libraryCategory, setLibraryCategory] = useState<"uploads" | "translated">(
+    "translated",
+  );
+  const [expandedBookId, setExpandedBookId] = useState<string | null>(null);
+  const [selectedBookId, setSelectedBookId] = useState<string | null>(null);
+  const [selectedUploadId, setSelectedUploadId] = useState<string | null>(null);
+  const [readerFont, setReaderFont] = useState<ReaderFontKey>("sans");
+  const [readerFontSize, setReaderFontSize] = useState(16);
+  const [readerPrefsLoaded, setReaderPrefsLoaded] = useState(false);
+  const [progressMinimized, setProgressMinimized] = useState(false);
+  const [progressPrefsLoaded, setProgressPrefsLoaded] = useState(false);
+  const readerCardRef = useRef<HTMLDivElement>(null);
+  const readerScrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    try {
+      const storedFont = window.localStorage.getItem(READER_FONT_STORAGE_KEY);
+      if (storedFont && storedFont in READER_FONTS) {
+        setReaderFont(storedFont as ReaderFontKey);
+      }
+      const storedSize = Number(
+        window.localStorage.getItem(READER_FONT_SIZE_STORAGE_KEY),
+      );
+      if (
+        Number.isFinite(storedSize) &&
+        storedSize >= READER_FONT_SIZE_MIN &&
+        storedSize <= READER_FONT_SIZE_MAX
+      ) {
+        setReaderFontSize(Math.round(storedSize));
+      }
+    } catch {
+      // localStorage may be unavailable (private mode / SSR); keep defaults.
+    }
+    setReaderPrefsLoaded(true);
+  }, []);
+
+  useEffect(() => {
+    if (!readerPrefsLoaded) return;
+    try {
+      window.localStorage.setItem(READER_FONT_STORAGE_KEY, readerFont);
+      window.localStorage.setItem(
+        READER_FONT_SIZE_STORAGE_KEY,
+        String(readerFontSize),
+      );
+    } catch {
+      // Ignore persistence failures.
+    }
+  }, [readerFont, readerFontSize, readerPrefsLoaded]);
+
+  useEffect(() => {
+    try {
+      setProgressMinimized(
+        window.localStorage.getItem(PROGRESS_MINIMIZED_STORAGE_KEY) === "1",
+      );
+    } catch {
+      // Ignore storage failures.
+    }
+    setProgressPrefsLoaded(true);
+  }, []);
+
+  useEffect(() => {
+    if (!progressPrefsLoaded) return;
+    try {
+      window.localStorage.setItem(
+        PROGRESS_MINIMIZED_STORAGE_KEY,
+        progressMinimized ? "1" : "0",
+      );
+    } catch {
+      // Ignore persistence failures.
+    }
+  }, [progressMinimized, progressPrefsLoaded]);
+
+  const refreshHealth = useCallback(async () => {
+    try {
+      const data = await api<HealthInfo>("/api/health");
+      setHealth(data);
+    } catch (error) {
+      setHealth({ ok: false, error: errorMessage(error) });
+    }
+  }, []);
+  const refreshUploads = useCallback(async (silent = false) => {
+    if (!silent) setUploadsLoading(true);
+    try {
+      const data = await api<{ files: UploadRecord[] }>("/api/uploads");
+      setUploads(data.files);
+    } catch (error) {
+      if (!silent) {
+        showPolishedToast({
+          title: "读取上传列表失败",
+          description: errorMessage(error),
+          rimVariant: "destructive",
+        });
+      }
+    } finally {
+      if (!silent) setUploadsLoading(false);
+    }
+  }, []);
+
+  const refreshBooks = useCallback(async (silent = false) => {
+    if (!silent) setBooksLoading(true);
+    try {
+      const data = await api<{ books: BookRecord[] }>("/api/books");
+      setBooks(data.books);
+    } catch (error) {
+      if (!silent) {
+        showPolishedToast({
+          title: "读取译书列表失败",
+          description: errorMessage(error),
+          rimVariant: "destructive",
+        });
+      }
+    } finally {
+      if (!silent) setBooksLoading(false);
+      setBooksLoadedOnce(true);
+    }
+  }, []);
+
+  const loadVfs = useCallback(async (path: string) => {
+    setVfsLoading(true);
+    setVfsError(null);
+    try {
+      const data = await api<{ path: string; entries: VfsEntry[] }>(
+        `/api/vfs?path=${encodeURIComponent(path)}`,
+      );
+      setVfsEntries(data.entries);
+      vfsPathRef.current = data.path;
+      setVfsPath(data.path);
+    } catch (error) {
+      setVfsError(errorMessage(error));
+      setVfsEntries([]);
+    } finally {
+      setVfsLoading(false);
+    }
+  }, []);
+
+  const openVfsFile = useCallback(async (path: string) => {
+    setFileLoading(true);
+    setVfsError(null);
+    try {
+      const data = await api<{ file: VfsFile }>(
+        `/api/vfs/file?path=${encodeURIComponent(path)}`,
+      );
+      setActiveFile(data.file);
+    } catch (error) {
+      setVfsError(errorMessage(error));
+    } finally {
+      setFileLoading(false);
+    }
+  }, []);
+
+  const pushHistory = useCallback((entry: ReaderHistoryEntry) => {
+    const current = historyRef.current[historyIndexRef.current];
+    if (current && current.kind === entry.kind && current.path === entry.path) return;
+    const next = historyRef.current.slice(0, historyIndexRef.current + 1);
+    next.push(entry);
+    if (next.length > 120) next.splice(0, next.length - 120);
+    historyRef.current = next;
+    historyIndexRef.current = next.length - 1;
+    setHistoryIndex(historyIndexRef.current);
+    setHistoryCount(next.length);
+  }, []);
+
+  const applyReaderTarget = useCallback(
+    async (entry: ReaderHistoryEntry) => {
+      if (entry.kind === "dir") {
+        setActiveFile(null);
+        await loadVfs(entry.path);
+        return;
+      }
+      const parent = entry.path.split("/").slice(0, -1).join("/") || "/library";
+      await Promise.all([
+        vfsPathRef.current === parent ? Promise.resolve() : loadVfs(parent),
+        openVfsFile(entry.path),
+      ]);
+    },
+    [loadVfs, openVfsFile],
+  );
+
+  const visitReaderTarget = useCallback(
+    async (entry: ReaderHistoryEntry) => {
+      pushHistory(entry);
+      await applyReaderTarget(entry);
+    },
+    [pushHistory, applyReaderTarget],
+  );
+
+  const goHistory = useCallback(
+    async (delta: number) => {
+      const nextIndex = historyIndexRef.current + delta;
+      const entry = historyRef.current[nextIndex];
+      if (!entry) return;
+      historyIndexRef.current = nextIndex;
+      setHistoryIndex(nextIndex);
+      await applyReaderTarget(entry);
+    },
+    [applyReaderTarget],
+  );
+
+  const openVfs = useCallback(
+    async (path: string) => {
+      await visitReaderTarget({ kind: "dir", path });
+    },
+    [visitReaderTarget],
+  );
+
+  const loadBookToc = useCallback(
+    async (bookId: string) => {
+      setActiveFile(null);
+      historyRef.current = [];
+      historyIndexRef.current = -1;
+      setHistoryIndex(-1);
+      setHistoryCount(0);
+      const dir = `/library/${bookId}`;
+      const toc = `${dir}/toc.md`;
+      pushHistory({ kind: "dir", path: dir });
+      pushHistory({ kind: "file", path: toc });
+      await loadVfs(dir);
+      await openVfsFile(toc);
+    },
+    [loadVfs, openVfsFile, pushHistory],
+  );
+
+  const openBook = useCallback(
+    async (bookId: string) => {
+      setLibraryCategory("translated");
+      setSelectedBookId(bookId);
+      setSelectedUploadId(null);
+      setExpandedBookId(bookId);
+      await loadBookToc(bookId);
+    },
+    [loadBookToc],
+  );
+
+  const startTranslation = useCallback(
+    async (id: string, silent = false) => {
+      setTranslatingIds((prev) => ({ ...prev, [id]: true }));
+      try {
+        await api<{ id: string; status: string }>("/api/books/translate", {
+          method: "POST",
+          body: JSON.stringify({ id }),
+        });
+        if (!silent) {
+          showPolishedToast({
+            title: "已开始翻译为中文",
+            description: "后台翻译完成后可在「译书」标签页按虚拟目录浏览",
+            rimVariant: "success",
+          });
+        }
+        window.setTimeout(() => void refreshBooks(true), 500);
+        window.setTimeout(() => void refreshBooks(true), 2500);
+      } catch (error) {
+        showPolishedToast({
+          title: "启动翻译失败",
+          description: errorMessage(error),
+          rimVariant: "destructive",
+        });
+      } finally {
+        setTranslatingIds((prev) => ({ ...prev, [id]: false }));
+      }
+    },
+    [refreshBooks],
+  );
+  useEffect(() => {
+    setOrigin(window.location.origin);
+    void refreshHealth();
+    void refreshUploads(true);
+    void refreshBooks(true);
+  }, [refreshHealth, refreshUploads, refreshBooks]);
+
+  const hasTranslatingBooks = useMemo(
+    () => books.some((book) => book.status === "translating"),
+    [books],
+  );
+
+  useEffect(() => {
+    if (!hasTranslatingBooks) return;
+    const id = window.setInterval(() => {
+      void refreshBooks(true);
+      if (vfsPath === "/library") void loadVfs("/library");
+    }, 2500);
+    return () => window.clearInterval(id);
+  }, [hasTranslatingBooks, refreshBooks, loadVfs, vfsPath]);
+
+  // Open the newest translated book automatically once after the first load.
+  useEffect(() => {
+    if (!booksLoadedOnce || autoOpenedBookRef.current) return;
+    const readyBook = books.find((book) => book.status === "done");
+    if (readyBook) {
+      autoOpenedBookRef.current = true;
+      void openBook(readyBook.id);
+    } else {
+      void loadVfs("/library");
+    }
+  }, [booksLoadedOnce, books, openBook, loadVfs]);
+  const uploadFile = useCallback(async (file: File) => {
+    setUploading(true);
+    setUploadError(null);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const data = await api<{ file: UploadRecord }>("/api/upload", {
+        method: "POST",
+        body: form,
+      });
+      setUploads((prev) => [
+        data.file,
+        ...prev.filter((item) => item.id !== data.file.id),
+      ]);
+      setLibraryCategory("uploads");
+      setSelectedUploadId(data.file.id);
+      setSelectedBookId(null);
+      setExpandedBookId(data.file.id);
+      setUploadDialogOpen(false);
+      const isTranslatable = [".epub", ".pdf"].includes(
+        data.file.extension.toLowerCase(),
+      );
+      if (isTranslatable) {
+        window.setTimeout(() => void refreshBooks(true), 150);
+        window.setTimeout(() => void refreshBooks(true), 400);
+        window.setTimeout(() => void refreshBooks(true), 1500);
+        window.setTimeout(() => void refreshBooks(true), 4000);
+      }
+      showPolishedToast({
+        title: "上传成功",
+        description: isTranslatable
+          ? `${data.file.name} · 已自动通知大模型翻译为中文`
+          : `${data.file.name} · ${formatBytes(data.file.size)}`,
+        rimVariant: "success",
+      });
+    } catch (error) {
+      const message = errorMessage(error);
+      setUploadError(message);
+      showPolishedToast({
+        title: "上传失败",
+        description: message,
+        rimVariant: "destructive",
+      });
+    } finally {
+      setUploading(false);
+    }
+  }, [refreshBooks]);
+
+  const removeUpload = useCallback(async (id: string) => {
+    try {
+      await api(`/api/uploads/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      setUploads((prev) => prev.filter((item) => item.id !== id));
+      setExpandedBookId((prev) => (prev === id ? null : prev));
+      setSelectedUploadId((prev) => (prev === id ? null : prev));
+      setSelectedBookId((prev) => (prev === id ? null : prev));
+      setActiveFile((prev) => (prev?.bookId === id ? null : prev));
+      void refreshBooks(true);
+      showPolishedToast({
+        title: "已删除上传文件",
+        description: id,
+      });
+    } catch (error) {
+      showPolishedToast({
+        title: "删除失败",
+        description: errorMessage(error),
+        rimVariant: "destructive",
+      });
+    }
+  }, [refreshBooks]);
+
+  const copyMcpEndpoint = useCallback(async () => {
+    const endpoint = `${origin}/api/mcp`;
+    try {
+      await navigator.clipboard.writeText(endpoint);
+      setCopiedMcp(true);
+      window.setTimeout(() => setCopiedMcp(false), 2000);
+      showPolishedToast({
+        title: "已复制 MCP 地址",
+        description: endpoint,
+        rimVariant: "success",
+      });
+    } catch {
+      showPolishedToast({
+        title: "复制失败",
+        description: "请手动选择并复制 MCP 地址",
+        rimVariant: "destructive",
+      });
+    }
+  }, [origin]);
+
+  const bookById = useMemo(
+    () => new Map(books.map((book) => [book.id, book])),
+    [books],
+  );
+
+  const translationJobs = useMemo(() => {
+    const jobs = new Map<
+      string,
+      {
+        id: string;
+        title: string;
+        progress: number;
+        translated: number;
+        total: number;
+        message?: string;
+      }
+    >();
+    for (const book of books) {
+      if (book.status !== "translating") continue;
+      jobs.set(book.id, {
+        id: book.id,
+        title: book.titleZh || book.title,
+        progress: Math.max(0, Math.min(100, book.progress || 0)),
+        translated: book.translatedDocuments || 0,
+        total: book.totalDocuments || 0,
+        message: book.message,
+      });
+    }
+    for (const [id, busy] of Object.entries(translatingIds)) {
+      if (!busy || jobs.has(id)) continue;
+      const book = bookById.get(id);
+      const upload = uploads.find((item) => item.id === id);
+      jobs.set(id, {
+        id,
+        title: book?.titleZh || book?.title || upload?.name || id,
+        progress: Math.max(0, Math.min(100, book?.progress || 0)),
+        translated: book?.translatedDocuments || 0,
+        total: book?.totalDocuments || 0,
+        message: book?.message ?? "正在启动翻译…",
+      });
+    }
+    return Array.from(jobs.values());
+  }, [books, translatingIds, bookById, uploads]);
+
+  const handleBookSelect = useCallback(
+    (book: BookRecord) => {
+      const isSame = expandedBookId === book.id;
+      setSelectedBookId(book.id);
+      setSelectedUploadId(null);
+      setExpandedBookId(isSame ? null : book.id);
+      if (isSame) return;
+      if (book.status === "done") {
+        void loadBookToc(book.id);
+      } else {
+        setActiveFile(null);
+      }
+    },
+    [expandedBookId, loadBookToc],
+  );
+
+  const handleUploadSelect = useCallback(
+    (upload: UploadRecord) => {
+      const book = bookById.get(upload.id);
+      const isSame = expandedBookId === upload.id;
+      setSelectedUploadId(upload.id);
+      setSelectedBookId(book ? book.id : null);
+      setExpandedBookId(isSame ? null : upload.id);
+      if (isSame) return;
+      if (book?.status === "done") {
+        void loadBookToc(book.id);
+      } else {
+        setActiveFile(null);
+      }
+    },
+    [bookById, expandedBookId, loadBookToc],
+  );
+
+  const openChapter = useCallback(
+    (book: BookRecord, chapter: ChapterRecord) => {
+      setSelectedBookId(book.id);
+      setSelectedUploadId(null);
+      setExpandedBookId(book.id);
+      void visitReaderTarget({
+        kind: "file",
+        path: `/library/${book.id}/chapters/${chapter.id}.md`,
+      });
+    },
+    [visitReaderTarget],
+  );
+
+  const openBookTocFile = useCallback(
+    (book: BookRecord) => {
+      setSelectedBookId(book.id);
+      setSelectedUploadId(null);
+      void visitReaderTarget({
+        kind: "file",
+        path: `/library/${book.id}/toc.md`,
+      });
+    },
+    [visitReaderTarget],
+  );
+
+  const navigateFromMarkdown = useCallback(
+    (target: string) => {
+      if (/^https?:\/\//i.test(target)) return;
+      const baseDir = activeFile
+        ? activeFile.path.split("/").slice(0, -1).join("/")
+        : vfsPath;
+      const resolved = target.startsWith("/")
+        ? target
+        : pathResolveVirtual(baseDir, target);
+      void visitReaderTarget({ kind: "file", path: resolved });
+    },
+    [activeFile, vfsPath, visitReaderTarget],
+  );
+
+  const enterReaderFullscreen = useCallback(() => {
+    setReaderFullscreen(true);
+    const el = readerCardRef.current;
+    if (el && !document.fullscreenElement) {
+      try {
+        void el.requestFullscreen?.().catch(() => undefined);
+      } catch {
+        // In-app overlay still works when native fullscreen is unavailable.
+      }
+    }
+  }, []);
+
+  const exitReaderFullscreen = useCallback(() => {
+    setReaderFullscreen(false);
+    if (document.fullscreenElement) {
+      try {
+        void document.exitFullscreen?.().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const toggleReaderFullscreen = useCallback(() => {
+    if (readerFullscreen) exitReaderFullscreen();
+    else enterReaderFullscreen();
+  }, [readerFullscreen, enterReaderFullscreen, exitReaderFullscreen]);
+
+  useEffect(() => {
+    const onChange = () => {
+      if (!document.fullscreenElement) setReaderFullscreen(false);
+    };
+    document.addEventListener("fullscreenchange", onChange);
+    return () => document.removeEventListener("fullscreenchange", onChange);
+  }, []);
+
+  useEffect(() => {
+    if (!readerFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [readerFullscreen]);
+
+  useEffect(() => {
+    readerScrollRef.current?.scrollTo({ top: 0 });
+  }, [activeFile?.path]);
+
+  const activeBook = activeFile ? (bookById.get(activeFile.bookId) ?? null) : null;
+  const activeChapterIndex =
+    activeFile?.chapterId && activeBook
+      ? activeBook.chapters.findIndex((chapter) => chapter.id === activeFile.chapterId)
+      : -1;
+  const prevChapter =
+    activeBook && activeChapterIndex > 0
+      ? activeBook.chapters[activeChapterIndex - 1]
+      : null;
+  const nextChapter =
+    activeBook &&
+    activeChapterIndex >= 0 &&
+    activeChapterIndex < activeBook.chapters.length - 1
+      ? activeBook.chapters[activeChapterIndex + 1]
+      : null;
+
+  const goToChapter = useCallback(
+    (chapter: ChapterRecord | null) => {
+      if (!chapter || !activeFile) return;
+      void visitReaderTarget({
+        kind: "file",
+        path: `/library/${activeFile.bookId}/chapters/${chapter.id}.md`,
+      });
+    },
+    [activeFile, visitReaderTarget],
+  );
+
+  const goHistoryRef = useRef(goHistory);
+  goHistoryRef.current = goHistory;
+  const prevChapterRef = useRef(prevChapter);
+  prevChapterRef.current = prevChapter;
+  const nextChapterRef = useRef(nextChapter);
+  nextChapterRef.current = nextChapter;
+
+  useEffect(() => {
+    if (!uploadDialogOpen && !mcpDialogOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setUploadDialogOpen(false);
+      setMcpDialogOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [uploadDialogOpen, mcpDialogOpen]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (uploadDialogOpen || mcpDialogOpen) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (event.key === "Escape" && readerFullscreen) {
+        event.preventDefault();
+        exitReaderFullscreen();
+        return;
+      }
+      if (event.altKey && event.key === "ArrowLeft") {
+        event.preventDefault();
+        void goHistoryRef.current(-1);
+        return;
+      }
+      if (event.altKey && event.key === "ArrowRight") {
+        event.preventDefault();
+        void goHistoryRef.current(1);
+        return;
+      }
+      if (readerFullscreen && event.key === "ArrowLeft" && !event.altKey) {
+        event.preventDefault();
+        goToChapter(prevChapterRef.current);
+        return;
+      }
+      if (readerFullscreen && event.key === "ArrowRight" && !event.altKey) {
+        event.preventDefault();
+        goToChapter(nextChapterRef.current);
+        return;
+      }
+      if (
+        (event.key === "f" || event.key === "F") &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        activeFile
+      ) {
+        event.preventDefault();
+        if (readerFullscreen) exitReaderFullscreen();
+        else enterReaderFullscreen();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    uploadDialogOpen,
+    mcpDialogOpen,
+    readerFullscreen,
+    activeFile,
+    exitReaderFullscreen,
+    enterReaderFullscreen,
+    goToChapter,
+  ]);
+
+  const copyVfsPath = useCallback(async (value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedVfsPath(true);
+      window.setTimeout(() => setCopiedVfsPath(false), 1800);
+      showPolishedToast({
+        title: "已复制虚拟路径",
+        description: value,
+        rimVariant: "success",
+      });
+    } catch {
+      showPolishedToast({
+        title: "复制失败",
+        description: "请手动选择并复制路径",
+        rimVariant: "destructive",
+      });
+    }
+  }, []);
+
+  const mcpEndpoint = `${origin || ""}/api/mcp`;
+
+  const selectedUpload = selectedUploadId
+    ? (uploads.find((upload) => upload.id === selectedUploadId) ?? null)
+    : null;
+  const selectedBook = selectedBookId
+    ? (bookById.get(selectedBookId) ?? null)
+    : null;
+  const detailBook =
+    selectedBook ??
+    (selectedUpload ? (bookById.get(selectedUpload.id) ?? null) : null);
+  const detailUpload =
+    selectedUpload ??
+    (selectedBook
+      ? (uploads.find((upload) => upload.id === selectedBook.id) ?? null)
+      : null);
+
+  const renderBookStatus = (book: BookRecord) => (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium",
+        book.status === "done"
+          ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+          : book.status === "error"
+            ? "border-red-200 bg-red-50 text-red-600"
+            : "border-amber-200 bg-amber-50 text-amber-700",
+      )}
+    >
+      {book.status === "done"
+        ? `${book.chapters.length} 章`
+        : book.status === "error"
+          ? "失败"
+          : `${book.progress}%`}
+    </span>
+  );
+
+  const renderBookToc = (book: BookRecord) => (
+    <div className="space-y-0.5">
+      <button
+        type="button"
+        onClick={() => openBookTocFile(book)}
+        className={cn(
+          "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] font-medium transition-colors hover:bg-muted",
+          activeFile?.path === `/library/${book.id}/toc.md`
+            ? "bg-emerald-100/70 text-emerald-900"
+            : "text-foreground",
+        )}
+      >
+        <FileText className="size-3 shrink-0 text-emerald-600" />
+        目录 · toc.md
+      </button>
+      <div className="vfs-scroll max-h-[240px] space-y-0.5 overflow-y-auto pr-1">
+        {book.chapters.map((chapter) => {
+          const chapterPath = `/library/${book.id}/chapters/${chapter.id}.md`;
+          const active = activeFile?.path === chapterPath;
+          return (
+            <button
+              key={chapter.id}
+              type="button"
+              onClick={() => openChapter(book, chapter)}
+              className={cn(
+                "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] transition-colors hover:bg-muted",
+                active
+                  ? "bg-emerald-100/70 font-medium text-emerald-900"
+                  : "text-foreground/85",
+              )}
+            >
+              <span className="w-6 shrink-0 text-right font-mono text-[10px] text-muted-foreground">
+                {chapter.index}
+              </span>
+              <span className="min-w-0 flex-1 truncate">{chapter.title}</span>
+              {chapter.status && chapter.status !== "done" ? (
+                <span
+                  className="size-1.5 shrink-0 rounded-full bg-amber-400"
+                  title="待翻译"
+                />
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  /* ----------------------------- render --------------------------- */
+
+  const showMinimizedProgressBar =
+    translationJobs.length > 0 && progressMinimized;
+  const averageProgress =
+    translationJobs.length > 0
+      ? Math.round(
+          translationJobs.reduce((sum, job) => sum + job.progress, 0) /
+            translationJobs.length,
+        )
+      : 0;
+
+  return (
+    <div
+      className={cn(
+        "relative flex h-dvh w-screen flex-col overflow-hidden bg-background",
+        showMinimizedProgressBar && "pb-11",
+      )}
+    >
+      {/* Background */}
+      <div className="pointer-events-none fixed inset-0 -z-10 overflow-hidden bg-background">
+        <div className="absolute -top-24 -left-20 size-72 rounded-full bg-emerald-100/70" />
+        <div className="absolute top-36 -right-24 size-80 rounded-full bg-sky-100/60" />
+        <div className="absolute bottom-8 left-1/3 size-64 rounded-full bg-amber-50/70" />
+      </div>
+
+      <PolishedToaster position="top-right" theme="light" />
+
+      <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-[220px_340px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] lg:overflow-hidden xl:grid-cols-[240px_380px_minmax(0,1fr)]">
+        {/* Left column: categories and actions */}
+        <aside className="flex min-h-0 flex-col border-b border-border/70 bg-muted/25 lg:border-r lg:border-b-0">
+          <div className="flex shrink-0 items-center gap-2.5 border-b border-border/60 bg-card/60 px-3 py-2.5">
+            <div className="relative flex size-8 shrink-0 items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-600 shadow-sm">
+              <BookOpen className="size-4" />
+              <span className="absolute -right-0.5 -bottom-0.5 size-2 rounded-full border-2 border-card bg-emerald-500" />
+            </div>
+            <div className="min-w-0 flex-1 leading-tight">
+              <p className="text-sm font-semibold tracking-tight">书译</p>
+              <p className="truncate text-[10px] text-muted-foreground">
+                上传 · 译书 · MCP
+              </p>
+            </div>
+            <HaloBadge
+              variant={health?.ok ? "default" : "destructive"}
+              live={Boolean(health?.ok)}
+              className="hidden px-2 py-0.5 text-[10px] sm:inline-flex"
+            >
+              {health?.ok ? "在线" : health ? "离线" : "…"}
+            </HaloBadge>
+          </div>
+
+          <div className="shrink-0 border-b border-border/50 px-2 py-2">
+            <p className="px-1.5 pb-1 text-[10px] font-semibold tracking-wider text-muted-foreground">
+              书库分类
+            </p>
+            <nav className="space-y-0.5">
+              <button
+                type="button"
+                onClick={() => setLibraryCategory("uploads")}
+                className={cn(
+                  "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
+                  libraryCategory === "uploads"
+                    ? "bg-emerald-100/80 font-semibold text-emerald-900"
+                    : "text-foreground/80 hover:bg-muted/70",
+                )}
+              >
+                <Upload className="size-3.5 shrink-0" />
+                <span className="min-w-0 flex-1 truncate">上传的书籍</span>
+                <span
+                  className={cn(
+                    "rounded-full px-1.5 py-0.5 font-mono text-[10px]",
+                    libraryCategory === "uploads"
+                      ? "bg-emerald-200/70 text-emerald-800"
+                      : "bg-muted text-muted-foreground",
+                  )}
+                >
+                  {uploads.length}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setLibraryCategory("translated")}
+                className={cn(
+                  "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
+                  libraryCategory === "translated"
+                    ? "bg-emerald-100/80 font-semibold text-emerald-900"
+                    : "text-foreground/80 hover:bg-muted/70",
+                )}
+              >
+                <BookOpen className="size-3.5 shrink-0" />
+                <span className="min-w-0 flex-1 truncate">翻译过的书籍</span>
+                <span
+                  className={cn(
+                    "rounded-full px-1.5 py-0.5 font-mono text-[10px]",
+                    libraryCategory === "translated"
+                      ? "bg-emerald-200/70 text-emerald-800"
+                      : "bg-muted text-muted-foreground",
+                  )}
+                >
+                  {books.length}
+                </span>
+              </button>
+            </nav>
+          </div>
+
+          <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2.5">
+            <div className="rounded-xl border border-border/70 bg-card/60 p-2.5 text-[11px]">
+              <div className="flex items-center justify-between py-0.5">
+                <span className="text-muted-foreground">上传文件</span>
+                <span className="font-mono font-medium">{uploads.length}</span>
+              </div>
+              <div className="flex items-center justify-between py-0.5">
+                <span className="text-muted-foreground">已完成译书</span>
+                <span className="font-mono font-medium">
+                  {books.filter((book) => book.status === "done").length}
+                </span>
+              </div>
+              <div className="flex items-center justify-between py-0.5">
+                <span className="text-muted-foreground">翻译中</span>
+                <span
+                  className={cn(
+                    "font-mono font-medium",
+                    translationJobs.length > 0 && "text-amber-700",
+                  )}
+                >
+                  {translationJobs.length}
+                </span>
+              </div>
+            </div>
+
+            {translationJobs.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setProgressMinimized((value) => !value)}
+                title={
+                  progressMinimized ? "展开翻译进度" : "缩小到底部栏"
+                }
+                className="flex w-full cursor-pointer items-center gap-2 rounded-xl border border-amber-200/80 bg-amber-50/70 px-2.5 py-2 text-left text-[11px] text-amber-800 transition-colors hover:bg-amber-50"
+              >
+                <span className="relative flex size-2 shrink-0">
+                  <span className="absolute inline-flex size-full animate-ping rounded-full bg-amber-400 opacity-60" />
+                  <span className="relative inline-flex size-2 rounded-full bg-amber-500" />
+                </span>
+                <span className="min-w-0 flex-1 truncate">
+                  翻译中 {translationJobs.length} 本
+                </span>
+                <span className="font-mono font-medium">
+                  {averageProgress}%
+                </span>
+                {progressMinimized ? (
+                  <ChevronUp className="size-3.5 shrink-0" />
+                ) : (
+                  <ChevronDown className="size-3.5 shrink-0" />
+                )}
+              </button>
+            ) : null}
+
+            <p className="px-1 text-[10px] leading-relaxed text-muted-foreground">
+              在中间栏点击书籍可展开目录，再点击章节在右侧阅读。翻译进度会显示在右下角浮动层，可随时缩小到底部栏。
+            </p>
+          </div>
+
+          <div className="shrink-0 space-y-2 border-t border-border/60 bg-card/40 p-2.5">
+            <HaloButton
+              type="button"
+              className="w-full"
+              onClick={() => setUploadDialogOpen(true)}
+            >
+              <Upload className="size-4" />
+              上传文件
+            </HaloButton>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => setMcpDialogOpen(true)}
+                className="inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-md border border-border/80 bg-card/70 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+              >
+                <Sparkles className="size-3" />
+                MCP 接口
+              </button>
+              <button
+                type="button"
+                onClick={() => void copyVfsPath("/library")}
+                title="复制 /library"
+                aria-label="复制 /library"
+                className="inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-md border border-border/80 bg-card/70 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+              >
+                {copiedVfsPath ? (
+                  <Check className="size-3" />
+                ) : (
+                  <Copy className="size-3" />
+                )}
+                /library
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  void refreshUploads();
+                  void refreshBooks();
+                  void loadVfs(vfsPath);
+                }}
+                className="inline-flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md border border-border/80 bg-card/70 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+              >
+                <RefreshCw
+                  className={cn(
+                    "size-3",
+                    (booksLoading || uploadsLoading) && "animate-spin",
+                  )}
+                />
+                刷新
+              </button>
+              <a
+                href="https://github.com/OpenSelena/libreget"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md border border-border/80 bg-card/70 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+              >
+                <Code2 className="size-3" />
+                源码
+              </a>
+            </div>
+          </div>
+        </aside>
+
+        {/* Middle column: books in the selected category */}
+        <section className="flex max-h-[55vh] min-h-0 flex-col border-b border-border/70 bg-card/50 lg:max-h-none lg:border-r lg:border-b-0">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-muted/30 px-3 py-2">
+            <div className="min-w-0">
+              <p className="truncate text-xs font-semibold">
+                {libraryCategory === "uploads"
+                  ? "上传的书籍"
+                  : "翻译过的书籍"}
+              </p>
+              <p className="text-[10px] text-muted-foreground">
+                {libraryCategory === "uploads" ? uploads.length : books.length}{" "}
+                本 · 点击书籍展开目录
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {libraryCategory === "uploads" ? (
+                <button
+                  type="button"
+                  onClick={() => setUploadDialogOpen(true)}
+                  aria-label="上传文件"
+                  title="上传文件"
+                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+                >
+                  <Upload className="size-3.5" />
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => {
+                  void refreshUploads(true);
+                  void refreshBooks(true);
+                }}
+                aria-label="刷新列表"
+                title="刷新列表"
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+              >
+                <RefreshCw
+                  className={cn(
+                    "size-3.5",
+                    (booksLoading || uploadsLoading) && "animate-spin",
+                  )}
+                />
+              </button>
+            </div>
+          </div>
+          <div className="vfs-scroll min-h-0 flex-1 overflow-y-auto">
+            {libraryCategory === "translated" ? (
+              books.length === 0 ? (
+                <div className="px-4 py-10 text-center text-xs text-muted-foreground">
+                  还没有翻译过的书籍
+                </div>
+              ) : (
+                books.map((book) => {
+                  const expanded = expandedBookId === book.id;
+                  const selected =
+                    selectedBookId === book.id && !selectedUploadId;
+                  return (
+                    <div
+                      key={book.id}
+                      className={cn(
+                        "border-b border-border/50",
+                        expanded && "bg-emerald-50/25",
+                      )}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleBookSelect(book)}
+                        className={cn(
+                          "flex w-full cursor-pointer items-start gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-muted/50",
+                          selected && "bg-emerald-50/70",
+                        )}
+                      >
+                        <img
+                          src={`/api/books/${book.id}/cover`}
+                          alt=""
+                          loading="lazy"
+                          className="h-[54px] w-9 shrink-0 rounded border border-border/70 bg-muted/40 object-cover"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-start justify-between gap-1.5">
+                            <p className="line-clamp-2 text-xs leading-snug font-semibold">
+                              {book.titleZh}
+                            </p>
+                            <ChevronRight
+                              className={cn(
+                                "mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-transform",
+                                expanded && "rotate-90",
+                              )}
+                            />
+                          </div>
+                          <p className="mt-0.5 truncate text-[10px] text-muted-foreground">
+                            {book.author ?? book.title}
+                          </p>
+                          <div className="mt-1 flex items-center gap-1.5">
+                            {renderBookStatus(book)}
+                            {book.status === "translating" ? (
+                              <span className="truncate text-[10px] text-muted-foreground">
+                                {book.translatedDocuments}/
+                                {book.totalDocuments || "?"} 章
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+                      </button>
+                      {expanded ? (
+                        <div className="border-t border-border/40 bg-card/70 px-2 py-1.5">
+                          {book.status === "error" ? (
+                            <div className="space-y-1.5 px-1 py-1">
+                              <p className="text-[11px] text-destructive">
+                                {book.message ?? "翻译失败"}
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => void startTranslation(book.id)}
+                                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-card px-2 text-[11px] font-medium text-foreground hover:bg-muted"
+                              >
+                                <Languages className="size-3" />
+                                重试翻译
+                              </button>
+                            </div>
+                          ) : book.chapters.length > 0 ? (
+                            renderBookToc(book)
+                          ) : (
+                            <p className="px-2 py-2 text-[11px] text-muted-foreground">
+                              {book.message ?? "正在准备目录…"}
+                            </p>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })
+              )
+            ) : uploads.length === 0 ? (
+              <div className="px-4 py-10 text-center text-xs text-muted-foreground">
+                还没有上传的书籍
+              </div>
+            ) : (
+              uploads.map((upload) => {
+                const book = bookById.get(upload.id);
+                const expanded = expandedBookId === upload.id;
+                const selected = selectedUploadId === upload.id;
+                const isTranslatable = [".epub", ".pdf"].includes(
+                  upload.extension.toLowerCase(),
+                );
+                const busy =
+                  Boolean(translatingIds[upload.id]) ||
+                  book?.status === "translating";
+                return (
+                  <div
+                    key={upload.id}
+                    className={cn(
+                      "border-b border-border/50",
+                      expanded && "bg-emerald-50/25",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleUploadSelect(upload)}
+                      className={cn(
+                        "flex w-full cursor-pointer items-start gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-muted/50",
+                        selected && "bg-emerald-50/70",
+                      )}
+                    >
+                      {book ? (
+                        <img
+                          src={`/api/books/${book.id}/cover`}
+                          alt=""
+                          loading="lazy"
+                          className="h-[54px] w-9 shrink-0 rounded border border-border/70 bg-muted/40 object-cover"
+                        />
+                      ) : (
+                        <span className="flex h-[54px] w-9 shrink-0 items-center justify-center rounded border border-border/70 bg-muted/40 text-muted-foreground">
+                          {fileIcon(upload.name)}
+                        </span>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-start justify-between gap-1.5">
+                          <p className="line-clamp-2 text-xs leading-snug font-semibold">
+                            {book?.titleZh ?? upload.name}
+                          </p>
+                          <ChevronRight
+                            className={cn(
+                              "mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-transform",
+                              expanded && "rotate-90",
+                            )}
+                          />
+                        </div>
+                        <p className="mt-0.5 truncate text-[10px] text-muted-foreground">
+                          {upload.name}
+                        </p>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                          <span className="rounded-full border border-border/70 bg-card/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                            {upload.extension.replace(".", "").toUpperCase() ||
+                              "FILE"}{" "}
+                            · {formatBytes(upload.size)}
+                          </span>
+                          {book ? (
+                            renderBookStatus(book)
+                          ) : isTranslatable ? (
+                            <span className="rounded-full border border-border/70 bg-card/70 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                              未翻译
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                    </button>
+                    {expanded ? (
+                      <div className="border-t border-border/40 bg-card/70 px-2 py-1.5">
+                        {book?.status === "error" ? (
+                          <div className="space-y-1.5 px-1 py-1">
+                            <p className="text-[11px] text-destructive">
+                              {book.message ?? "翻译失败"}
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => void startTranslation(upload.id)}
+                              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-card px-2 text-[11px] font-medium text-foreground hover:bg-muted"
+                            >
+                              <Languages className="size-3" />
+                              重试翻译
+                            </button>
+                          </div>
+                        ) : book && book.chapters.length > 0 ? (
+                          renderBookToc(book)
+                        ) : isTranslatable ? (
+                          <div className="space-y-1.5 px-1 py-1">
+                            <p className="text-[11px] text-muted-foreground">
+                              {busy
+                                ? (book?.message ?? "正在通知大模型翻译…")
+                                : "尚未翻译为中文"}
+                            </p>
+                            {busy ? null : (
+                              <button
+                                type="button"
+                                onClick={() => void startTranslation(upload.id)}
+                                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100"
+                              >
+                                <Languages className="size-3" />
+                                翻译为中文
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <p className="px-2 py-2 text-[11px] text-muted-foreground">
+                            非 EPUB / PDF 文件，仅支持上传与 MCP 读取。
+                          </p>
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </section>
+
+        {/* Right column: reader / book detail */}
+        <div
+          ref={readerCardRef}
+          className={cn(
+            "flex h-[72vh] min-h-0 min-w-0 flex-col bg-card/30 lg:h-full",
+            readerFullscreen &&
+              "fixed inset-0 z-[100] h-screen w-screen bg-background",
+          )}
+        >
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-muted/25 px-3 py-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void goHistory(-1)}
+                  disabled={historyIndex <= 0}
+                  aria-label="后退"
+                  title="后退（Alt + ←）"
+                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md border border-border/80 bg-card/60 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:border-border/80 disabled:hover:text-muted-foreground"
+                >
+                  <ArrowLeft className="size-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void goHistory(1)}
+                  disabled={historyIndex >= historyCount - 1}
+                  aria-label="前进"
+                  title="前进（Alt + →）"
+                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md border border-border/80 bg-card/60 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:border-border/80 disabled:hover:text-muted-foreground"
+                >
+                  <ArrowRight className="size-3.5" />
+                </button>
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-xs font-semibold">
+                  {activeFile
+                    ? (activeFile.chapterTitle ?? activeFile.displayName)
+                    : detailBook
+                      ? detailBook.titleZh
+                      : detailUpload
+                        ? detailUpload.name
+                        : "阅读区"}
+                </p>
+                <p className="truncate font-mono text-[10px] text-muted-foreground">
+                  {activeFile
+                    ? activeFile.path
+                    : detailBook
+                      ? `/library/${detailBook.id}`
+                      : detailUpload
+                        ? detailUpload.id
+                        : "选择中间栏的书籍开始阅读"}
+                  {activeFile && activeChapterIndex >= 0
+                    ? ` · 第 ${activeChapterIndex + 1}/${activeBook?.chapters.length ?? 0} 章`
+                    : ""}
+                </p>
+              </div>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              {activeFile ? (
+                <>
+                  {!activeFile.name.endsWith(".json") ? (
+                    <div className="flex items-center gap-1 rounded-md border border-border/80 bg-card/60 px-2 py-1">
+                      <Type className="size-3.5 shrink-0 text-muted-foreground" />
+                      <select
+                        value={readerFont}
+                        onChange={(event) =>
+                          setReaderFont(event.target.value as ReaderFontKey)
+                        }
+                        aria-label="阅读字体"
+                        title="选择阅读字体"
+                        className="h-6 cursor-pointer bg-transparent text-[11px] font-medium text-foreground outline-none"
+                      >
+                        {(Object.keys(READER_FONTS) as ReaderFontKey[]).map(
+                          (key) => (
+                            <option key={key} value={key}>
+                              {READER_FONTS[key].label}
+                            </option>
+                          ),
+                        )}
+                      </select>
+                      <span className="mx-0.5 h-4 w-px bg-border/80" />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setReaderFontSize((size) =>
+                            Math.max(READER_FONT_SIZE_MIN, size - 1),
+                          )
+                        }
+                        disabled={readerFontSize <= READER_FONT_SIZE_MIN}
+                        aria-label="减小字号"
+                        title="减小字号"
+                        className="inline-flex size-6 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35"
+                      >
+                        <Minus className="size-3" />
+                      </button>
+                      <span className="w-7 text-center text-[11px] tabular-nums text-muted-foreground">
+                        {readerFontSize}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setReaderFontSize((size) =>
+                            Math.min(READER_FONT_SIZE_MAX, size + 1),
+                          )
+                        }
+                        disabled={readerFontSize >= READER_FONT_SIZE_MAX}
+                        aria-label="增大字号"
+                        title="增大字号"
+                        className="inline-flex size-6 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35"
+                      >
+                        <Plus className="size-3" />
+                      </button>
+                    </div>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => goToChapter(prevChapter)}
+                    disabled={!prevChapter}
+                    aria-label="上一章"
+                    title="上一章（全屏时 ←）"
+                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-card/60 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <ChevronLeft className="size-3.5" />
+                    上一章
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => goToChapter(nextChapter)}
+                    disabled={!nextChapter}
+                    aria-label="下一章"
+                    title="下一章（全屏时 →）"
+                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-card/60 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    下一章
+                    <ChevronRight className="size-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void copyVfsPath(activeFile.path)}
+                    className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-border/80 bg-card/60 px-2.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+                  >
+                    <Copy className="size-3" />
+                    复制路径
+                  </button>
+                  <a
+                    href={`/api/vfs/file?path=${encodeURIComponent(activeFile.path)}&raw=1`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border/80 bg-card/60 px-2.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+                  >
+                    <ExternalLink className="size-3" />
+                    原文
+                  </a>
+                </>
+              ) : null}
+              {activeFile || readerFullscreen ? (
+                <button
+                  type="button"
+                  onClick={toggleReaderFullscreen}
+                  aria-label={readerFullscreen ? "退出全屏" : "全屏阅读"}
+                  title={
+                    readerFullscreen ? "退出全屏（Esc）" : "全屏阅读（F）"
+                  }
+                  className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50/80 px-2.5 text-[11px] font-medium text-emerald-700 transition-colors hover:border-emerald-300 hover:bg-emerald-100/80"
+                >
+                  {readerFullscreen ? (
+                    <Minimize2 className="size-3" />
+                  ) : (
+                    <Maximize2 className="size-3" />
+                  )}
+                  {readerFullscreen ? "退出全屏" : "全屏"}
+                </button>
+              ) : null}
+            </div>
+          </div>
+          {readerFullscreen ? (
+            <div className="flex shrink-0 flex-wrap items-center justify-center gap-x-2 gap-y-0.5 border-b border-border/50 bg-muted/20 px-2 py-1 text-center text-[11px] text-muted-foreground">
+              <span>
+                {activeBook?.titleZh ?? activeBook?.title ?? "虚拟目录"}
+              </span>
+              <span>·</span>
+              <span>
+                全屏阅读中 · Esc 退出 · ← → 切换章节 · Alt + ← → 后退/前进
+              </span>
+            </div>
+          ) : null}
+          {fileLoading ? (
+            <div className="flex min-h-[320px] flex-1 flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+              <Loader2 className="size-5 animate-spin" />
+              正在打开文件…
+            </div>
+          ) : activeFile ? (
+            <div
+              ref={readerScrollRef}
+              className="reader-scroll min-h-0 flex-1 overflow-x-hidden px-4 py-3 sm:px-5"
+            >
+              {activeFile.name.endsWith(".json") ? (
+                <CodeBlock
+                  code={activeFile.content}
+                  language="json"
+                  className="border-border/70 bg-muted/30"
+                />
+              ) : (
+                <article
+                  className={cn(
+                    "reader-content mx-auto pb-6",
+                    readerFullscreen
+                      ? "max-w-3xl px-4 py-2"
+                      : "max-w-3xl",
+                  )}
+                  style={
+                    {
+                      "--reader-font-family": READER_FONTS[readerFont].stack,
+                      "--reader-font-size": `${readerFontSize}px`,
+                    } as CSSProperties
+                  }
+                >
+                  <MarkdownView
+                    content={activeFile.content}
+                    bookId={activeFile.bookId}
+                    onNavigate={navigateFromMarkdown}
+                  />
+                </article>
+              )}
+            </div>
+          ) : detailBook || detailUpload ? (
+            <div className="vfs-scroll min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+              <div className="mx-auto flex max-w-xl flex-col gap-4">
+                <div className="flex gap-4">
+                  {detailBook ? (
+                    <img
+                      src={`/api/books/${detailBook.id}/cover`}
+                      alt={`${detailBook.titleZh} 封面`}
+                      className="aspect-[2/3] w-28 shrink-0 rounded-lg border border-border/70 object-cover shadow-sm"
+                    />
+                  ) : (
+                    <div className="flex aspect-[2/3] w-28 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-muted/40 text-muted-foreground">
+                      {detailUpload ? (
+                        fileIcon(detailUpload.name)
+                      ) : (
+                        <BookOpen className="size-6" />
+                      )}
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <p className="text-base leading-snug font-semibold">
+                      {detailBook?.titleZh ?? detailUpload?.name ?? "书籍"}
+                    </p>
+                    {detailBook ? (
+                      <p className="text-xs text-muted-foreground">
+                        {detailBook.title}
+                        {detailBook.author ? ` · ${detailBook.author}` : ""}
+                      </p>
+                    ) : null}
+                    {detailUpload ? (
+                      <p className="font-mono text-[10px] break-all text-muted-foreground">
+                        {detailUpload.id} · {formatBytes(detailUpload.size)} ·{" "}
+                        {formatTime(detailUpload.uploadedAt)}
+                      </p>
+                    ) : null}
+                    {detailBook ? (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        {renderBookStatus(detailBook)}
+                        {detailBook.status === "translating" ? (
+                          <span className="text-[11px] text-muted-foreground">
+                            {detailBook.translatedDocuments}/
+                            {detailBook.totalDocuments || "?"} 章 · 进度见右下角浮动层
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+                {detailBook?.status === "error" ? (
+                  <p className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                    {detailBook.message ?? "翻译失败"}
+                  </p>
+                ) : null}
+                <div className="flex flex-wrap items-center gap-2">
+                  {detailBook?.status === "done" ? (
+                    <HaloButton
+                      type="button"
+                      onClick={() => void loadBookToc(detailBook.id)}
+                    >
+                      <FolderOpen className="size-4" />
+                      打开目录
+                    </HaloButton>
+                  ) : detailBook?.status === "error" ? (
+                    <HaloButton
+                      type="button"
+                      onClick={() => void startTranslation(detailBook.id)}
+                    >
+                      <Languages className="size-4" />
+                      重试翻译
+                    </HaloButton>
+                  ) : detailUpload &&
+                    [".epub", ".pdf"].includes(
+                      detailUpload.extension.toLowerCase(),
+                    ) ? (
+                    detailBook?.status === "translating" ||
+                    translatingIds[detailUpload.id] ? (
+                      <HaloButton
+                        type="button"
+                        isLoading
+                        loadingText="翻译中…"
+                      >
+                        <Languages className="size-4" />
+                        翻译中
+                      </HaloButton>
+                    ) : (
+                      <HaloButton
+                        type="button"
+                        onClick={() => void startTranslation(detailUpload.id)}
+                      >
+                        <Languages className="size-4" />
+                        翻译为中文
+                      </HaloButton>
+                    )
+                  ) : null}
+                  {detailUpload ? (
+                    <>
+                      <a
+                        href={`/api/uploads/${encodeURIComponent(detailUpload.storedName)}?download=1`}
+                        download={detailUpload.name}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-full border border-border/80 bg-card/70 px-3.5 text-xs font-medium text-foreground transition-colors hover:border-ring/60 hover:bg-muted"
+                      >
+                        <Download className="size-3.5" />
+                        下载原文件
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => void removeUpload(detailUpload.id)}
+                        aria-label={`删除 ${detailUpload.name}`}
+                        title="删除上传文件"
+                        className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-border/80 bg-card/70 px-3.5 text-xs font-medium text-muted-foreground transition-colors hover:border-destructive/50 hover:text-destructive"
+                      >
+                        <Trash2 className="size-3.5" />
+                        删除上传
+                      </button>
+                    </>
+                  ) : null}
+                </div>
+                {detailBook && detailBook.chapters.length > 0 ? (
+                  <div className="rounded-lg border border-border/70 bg-card/50">
+                    <div className="border-b border-border/60 px-3 py-2 text-[11px] font-semibold text-muted-foreground">
+                      目录
+                    </div>
+                    <div className="p-1.5">{renderBookToc(detailBook)}</div>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          ) : (
+            <div className="flex min-h-[320px] flex-1 items-center justify-center p-6">
+              <EmptyState
+                icon={<BookOpen className="size-5" />}
+                title="选择一本书开始阅读"
+                description="在中间栏点击书籍展开目录，再点击章节即可在这里阅读中文译文。"
+              />
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Floating translation progress layer / minimized bottom bar */}
+      {translationJobs.length > 0 && !progressMinimized ? (
+        <aside
+          aria-label="翻译进度"
+          className="fixed right-4 bottom-4 z-[120] flex max-h-[min(48vh,380px)] w-[min(360px,calc(100vw-2rem))] flex-col overflow-hidden rounded-2xl border border-emerald-200/80 bg-card/95 shadow-xl backdrop-blur-xl"
+        >
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-emerald-50/60 px-3 py-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="relative flex size-2 shrink-0">
+                <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-60" />
+                <span className="relative inline-flex size-2 rounded-full bg-emerald-500" />
+              </span>
+              <p className="text-xs font-semibold">翻译进度</p>
+              <span className="rounded-full border border-emerald-200 bg-card/70 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700">
+                {translationJobs.length} 本进行中
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setProgressMinimized(true)}
+              aria-label="缩小到底部栏"
+              title="缩小到底部栏"
+              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+            >
+              <ChevronDown className="size-3.5" />
+            </button>
+          </div>
+          <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2.5">
+            {translationJobs.map((job) => (
+              <div
+                key={job.id}
+                className="rounded-xl border border-border/70 bg-card/70 p-2.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <p className="line-clamp-1 text-xs font-medium">
+                    {job.title}
+                  </p>
+                  <span className="shrink-0 font-mono text-[11px] font-semibold text-emerald-700">
+                    {job.progress}%
+                  </span>
+                </div>
+                <HaloProgress
+                  value={job.progress}
+                  showValue={false}
+                  className="mt-2"
+                />
+                <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
+                  <span className="truncate">
+                    {job.message ?? "正在翻译…"}
+                  </span>
+                  <span className="shrink-0 font-mono">
+                    {job.translated}/{job.total || "?"} 章
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+          <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/50 px-3 py-1.5 text-[10px] text-muted-foreground">
+            <span>可随时缩小到底部栏继续显示进度</span>
+            <button
+              type="button"
+              onClick={() => setProgressMinimized(true)}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 text-[11px] font-medium text-emerald-700 transition-colors hover:text-emerald-900"
+            >
+              <ChevronDown className="size-3" />
+              缩小
+            </button>
+          </div>
+        </aside>
+      ) : null}
+
+      {showMinimizedProgressBar ? (
+        <div
+          aria-label="翻译进度（已缩小）"
+          className="fixed inset-x-0 bottom-0 z-[120] flex h-11 items-center gap-2 border-t border-emerald-200/80 bg-card/95 px-2 shadow-[0_-6px_20px_rgba(47,79,69,0.08)] backdrop-blur-xl sm:gap-3 sm:px-4"
+        >
+          <div className="flex shrink-0 items-center gap-2 text-xs font-semibold">
+            <span className="relative flex size-2">
+              <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-60" />
+              <span className="relative inline-flex size-2 rounded-full bg-emerald-500" />
+            </span>
+            <span className="hidden sm:inline">翻译中</span>
+            <span className="font-mono text-emerald-700">
+              {translationJobs.length} 本
+            </span>
+          </div>
+          <div className="flex min-w-0 flex-1 items-center gap-3 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {translationJobs.map((job) => (
+              <div
+                key={job.id}
+                className="flex min-w-0 shrink-0 items-center gap-2"
+              >
+                <span className="max-w-[120px] truncate text-[11px] font-medium sm:max-w-[200px]">
+                  {job.title}
+                </span>
+                <div className="hidden w-32 shrink-0 sm:block">
+                  <HaloProgress value={job.progress} showValue={false} />
+                </div>
+                <span className="font-mono text-[11px] font-semibold text-emerald-700">
+                  {job.progress}%
+                </span>
+                <span className="hidden font-mono text-[10px] text-muted-foreground md:inline">
+                  {job.translated}/{job.total || "?"} 章
+                </span>
+              </div>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => setProgressMinimized(false)}
+            aria-label="展开翻译进度"
+            title="展开翻译进度"
+            className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
+          >
+            <ChevronUp className="size-3.5" />
+            展开
+          </button>
+        </div>
+      ) : null}
+
+      {/* Upload dialog */}
+      {uploadDialogOpen ? (
+        <div
+          className="fixed inset-0 z-[140] flex items-center justify-center bg-foreground/20 p-4 backdrop-blur-sm"
+          onClick={() => setUploadDialogOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="上传文件"
+            className="w-full max-w-xl rounded-2xl border border-border bg-card p-4 shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="flex items-center gap-2 text-sm font-semibold">
+                  <Upload className="size-4 text-emerald-600" />
+                  上传文件
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  文件保存在本机 uploads 目录，可通过 MCP 接口让大模型读取；上传 EPUB / PDF 会自动开始中文翻译。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUploadDialogOpen(false)}
+                aria-label="关闭上传窗口"
+                className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragActive(true);
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault();
+                setDragActive(false);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragActive(false);
+                const file = e.dataTransfer.files?.[0];
+                if (file) void uploadFile(file);
+              }}
+              className={cn(
+                "mt-4 flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed px-6 py-9 text-center transition-colors",
+                dragActive
+                  ? "border-primary bg-primary/5"
+                  : "border-border/80 bg-muted/25",
+              )}
+            >
+              <input
+                ref={uploadInputRef}
+                type="file"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) void uploadFile(file);
+                  e.currentTarget.value = "";
+                }}
+              />
+              <div className="flex size-12 items-center justify-center rounded-2xl border border-emerald-200 bg-emerald-50 text-emerald-600">
+                {uploading ? (
+                  <Loader2 className="size-5 animate-spin" />
+                ) : (
+                  <Upload className="size-5" />
+                )}
+              </div>
+              <div className="space-y-1">
+                <p className="text-sm font-medium">
+                  {uploading ? "正在上传…" : "拖拽文件到这里，或点击选择文件"}
+                </p>
+                <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
+                  支持文本、Markdown、JSON、CSV、PDF、DOCX、图片等格式，单文件上限 50 MB
+                </p>
+              </div>
+              <HaloButton
+                type="button"
+                isLoading={uploading}
+                loadingText="上传中…"
+                onClick={() => uploadInputRef.current?.click()}
+              >
+                <Upload className="size-4" />
+                选择文件
+              </HaloButton>
+            </div>
+            {uploadError ? (
+              <div className="mt-3 flex items-start gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive">
+                <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                <span className="break-all">{uploadError}</span>
+              </div>
+            ) : null}
+            <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+              <HaloBadge variant="outline">POST /api/upload</HaloBadge>
+              <HaloBadge variant="outline">GET /api/uploads</HaloBadge>
+              <HaloBadge variant="outline">DELETE /api/uploads/[id]</HaloBadge>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* MCP dialog */}
+      {mcpDialogOpen ? (
+        <div
+          className="fixed inset-0 z-[140] flex items-center justify-center bg-foreground/20 p-4 backdrop-blur-sm"
+          onClick={() => setMcpDialogOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="MCP 接口"
+            className="w-full max-w-lg rounded-2xl border border-border bg-card p-4 shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="flex items-center gap-2 text-sm font-semibold">
+                  <Sparkles className="size-4 text-emerald-600" />
+                  MCP 接口
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  将以下地址添加到支持 Streamable HTTP 的 MCP 客户端，由大模型主动调用上传与查询工具。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMcpDialogOpen(false)}
+                aria-label="关闭 MCP 窗口"
+                className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <div className="mt-4 flex items-center gap-2 rounded-xl border border-border/70 bg-muted/40 px-3 py-2">
+              <code className="min-w-0 flex-1 truncate text-xs text-foreground">
+                {mcpEndpoint}
+              </code>
+              <HaloButton
+                type="button"
+                onClick={() => void copyMcpEndpoint()}
+                className="shrink-0"
+              >
+                {copiedMcp ? (
+                  <Check className="size-4" />
+                ) : (
+                  <Copy className="size-4" />
+                )}
+                {copiedMcp ? "已复制" : "复制"}
+              </HaloButton>
+            </div>
+            <div className="mt-3 flex flex-wrap items-center gap-1.5">
+              {[
+                "upload_file",
+                "list_uploads",
+                "get_upload",
+                "delete_upload",
+                "list_virtual_files",
+                "read_virtual_file",
+                "get_translation_job",
+                "list_book_images",
+                "get_book_image",
+                "save_book_image",
+                "save_translation_chapter",
+                "update_translation_titles",
+              ].map((tool) => (
+                <HaloBadge key={tool} variant="outline">
+                  {tool}
+                </HaloBadge>
+              ))}
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
+              大模型可调用 <code className="text-foreground">upload_file</code>{" "}
+              上传文本或 Base64 文件，再用{" "}
+              <code className="text-foreground">get_upload</code>{" "}
+              读取文本 / 图片内容；插图通过{" "}
+              <code className="text-foreground">get_book_image</code>{" "}
+              直接交给多模态模型翻译并重建，再用{" "}
+              <code className="text-foreground">save_book_image</code>{" "}
+              写回；也支持通过普通 HTTP 接口{" "}
+              <code className="text-foreground">POST /api/upload</code>{" "}
+              上传（multipart 字段 <code className="text-foreground">file</code>）。
+            </p>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

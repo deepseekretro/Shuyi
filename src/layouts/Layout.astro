@@ -1,0 +1,32 @@
+---
+import "@fontsource-variable/geist";
+import "@fontsource-variable/noto-sans-sc";
+import "@fontsource-variable/noto-serif-sc";
+import "@fontsource/lxgw-wenkai/500.css";
+import "@/styles/global.css";
+
+interface Props {
+  title?: string;
+  description?: string;
+}
+
+const {
+  title = "书译 · 上传与译书工作台",
+  description = "书译（Shuyi）：基于 Astro 与 Cult UI 构建的图书翻译工作台，上传 EPUB / PDF 书籍，由大模型通过 MCP 翻译为中文并在线浏览。",
+} = Astro.props;
+---
+
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content={description} />
+    <meta name="theme-color" content="#f4faf6" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>{title}</title>
+  </head>
+  <body class="min-h-screen bg-background font-sans text-foreground antialiased">
+    <slot />
+  </body>
+</html>
