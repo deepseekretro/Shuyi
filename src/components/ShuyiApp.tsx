@@ -1119,6 +1119,11 @@ export default function ShuyiApp() {
     (selectedBook
       ? (uploads.find((upload) => upload.id === selectedBook.id) ?? null)
       : null);
+  // While reading, the middle column focuses only on the current book.
+  const readingBook = activeBook ?? detailBook ?? null;
+  const readingUpload = readingBook
+    ? (uploads.find((upload) => upload.id === readingBook.id) ?? null)
+    : detailUpload;
 
   const renderBookStatus = (book: BookRecord) => (
     <span
@@ -1154,7 +1159,7 @@ export default function ShuyiApp() {
         <FileText className="size-3 shrink-0 text-emerald-600" />
         目录 · toc.md
       </button>
-      <div className="vfs-scroll max-h-[240px] space-y-0.5 overflow-y-auto pr-1">
+      <div className="vfs-scroll max-h-[min(55vh,520px)] space-y-0.5 overflow-y-auto pr-1">
         {book.chapters.map((chapter) => {
           const chapterPath = `/library/${book.id}/chapters/${chapter.id}.md`;
           const active = activeFile?.path === chapterPath;
@@ -1423,50 +1428,73 @@ export default function ShuyiApp() {
         {/* Middle column: books in the selected category */}
         <section className="flex max-h-[55vh] min-h-0 flex-col border-b border-border/70 bg-card/50 lg:max-h-none lg:border-r lg:border-b-0">
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-muted/30 px-3 py-2">
-            <div className="min-w-0">
-              <p className="truncate text-xs font-semibold">
-                {libraryCategory === "uploads"
-                  ? "上传的书籍"
-                  : "翻译过的书籍"}
-              </p>
-              <p className="text-[10px] text-muted-foreground">
-                {libraryCategory === "uploads" ? uploads.length : books.length}{" "}
-                本 ·{" "}
-                {readerOpen
-                  ? "点击书籍展开目录"
-                  : "点击「阅读」进入三栏阅读"}
-              </p>
-            </div>
-            <div className="flex shrink-0 items-center gap-1">
-              {libraryCategory === "uploads" ? (
+            {readerOpen ? (
+              <>
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-semibold">正在阅读</p>
+                  <p className="truncate text-[10px] text-muted-foreground">
+                    {readingBook
+                      ? `${readingBook.titleZh} · ${readingBook.chapters.length} 章`
+                      : readingUpload
+                        ? readingUpload.name
+                        : "本书封面与目录"}
+                  </p>
+                </div>
                 <button
                   type="button"
-                  onClick={() => setUploadDialogOpen(true)}
-                  aria-label="上传文件"
-                  title="上传文件"
-                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+                  onClick={closeReader}
+                  title="返回书库"
+                  className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-card/70 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
                 >
-                  <Upload className="size-3.5" />
+                  <ChevronLeft className="size-3.5" />
+                  书库
                 </button>
-              ) : null}
-              <button
-                type="button"
-                onClick={() => {
-                  void refreshUploads(true);
-                  void refreshBooks(true);
-                }}
-                aria-label="刷新列表"
-                title="刷新列表"
-                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
-              >
-                <RefreshCw
-                  className={cn(
-                    "size-3.5",
-                    (booksLoading || uploadsLoading) && "animate-spin",
-                  )}
-                />
-              </button>
-            </div>
+              </>
+            ) : (
+              <>
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-semibold">
+                    {libraryCategory === "uploads"
+                      ? "上传的书籍"
+                      : "翻译过的书籍"}
+                  </p>
+                  <p className="text-[10px] text-muted-foreground">
+                    {libraryCategory === "uploads" ? uploads.length : books.length}{" "}
+                    本 · 点击「阅读」进入三栏阅读
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {libraryCategory === "uploads" ? (
+                    <button
+                      type="button"
+                      onClick={() => setUploadDialogOpen(true)}
+                      aria-label="上传文件"
+                      title="上传文件"
+                      className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+                    >
+                      <Upload className="size-3.5" />
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void refreshUploads(true);
+                      void refreshBooks(true);
+                    }}
+                    aria-label="刷新列表"
+                    title="刷新列表"
+                    className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+                  >
+                    <RefreshCw
+                      className={cn(
+                        "size-3.5",
+                        (booksLoading || uploadsLoading) && "animate-spin",
+                      )}
+                    />
+                  </button>
+                </div>
+              </>
+            )}
           </div>
           {!readerOpen ? (
             <div className="vfs-scroll min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
@@ -1647,7 +1675,112 @@ export default function ShuyiApp() {
             </div>
           ) : (
           <div className="vfs-scroll min-h-0 flex-1 overflow-y-auto">
-            {libraryCategory === "translated" ? (
+            {readingBook || readingUpload ? (
+              <div className="flex flex-col gap-4 p-4">
+                {readingBook ? (
+                  <>
+                    <div className="flex flex-col items-center gap-3 text-center">
+                      <img
+                        src={`/api/books/${readingBook.id}/cover`}
+                        alt={`${readingBook.titleZh} 封面`}
+                        className="aspect-[2/3] w-36 rounded-xl border border-border/70 bg-muted/40 object-cover shadow-sm"
+                      />
+                      <div className="min-w-0 space-y-1">
+                        <p className="text-sm leading-snug font-semibold">
+                          {readingBook.titleZh}
+                        </p>
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">
+                          {readingBook.title}
+                          {readingBook.author ? ` · ${readingBook.author}` : ""}
+                        </p>
+                        <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
+                          {renderBookStatus(readingBook)}
+                          {readingBook.status === "translating" ? (
+                            <span className="text-[10px] text-muted-foreground">
+                              {readingBook.translatedDocuments}/
+                              {readingBook.totalDocuments || "?"} 章
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+                    {readingBook.status === "error" ? (
+                      <div className="space-y-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2">
+                        <p className="text-[11px] text-destructive">
+                          {readingBook.message ?? "翻译失败"}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void startTranslation(readingBook.id)}
+                          className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-card px-2 text-[11px] font-medium text-foreground hover:bg-muted"
+                        >
+                          <Languages className="size-3" />
+                          重试翻译
+                        </button>
+                      </div>
+                    ) : null}
+                    {readingBook.chapters.length > 0 ? (
+                      <div className="rounded-xl border border-border/70 bg-card/60">
+                        <div className="flex items-center justify-between border-b border-border/60 px-3 py-2">
+                          <span className="text-[11px] font-semibold text-muted-foreground">
+                            目录
+                          </span>
+                          <span className="text-[10px] text-muted-foreground">
+                            {readingBook.chapters.length} 章
+                          </span>
+                        </div>
+                        <div className="p-2">{renderBookToc(readingBook)}</div>
+                      </div>
+                    ) : (
+                      <p className="rounded-lg border border-border/70 bg-card/60 px-3 py-4 text-center text-[11px] text-muted-foreground">
+                        {readingBook.message ?? "正在准备目录…"}
+                      </p>
+                    )}
+                  </>
+                ) : readingUpload ? (
+                  <>
+                    <div className="flex flex-col items-center gap-3 text-center">
+                      <div className="flex aspect-[2/3] w-32 items-center justify-center rounded-xl border border-border/70 bg-muted/40 text-muted-foreground">
+                        {fileIcon(readingUpload.name)}
+                      </div>
+                      <div className="min-w-0 space-y-1">
+                        <p className="text-sm leading-snug font-semibold break-all">
+                          {readingUpload.name}
+                        </p>
+                        <p className="font-mono text-[10px] text-muted-foreground">
+                          {readingUpload.extension.replace(".", "").toUpperCase() || "FILE"} ·{" "}
+                          {formatBytes(readingUpload.size)}
+                        </p>
+                      </div>
+                    </div>
+                    {[".epub", ".pdf", ".mobi", ".azw3"].includes(
+                      readingUpload.extension.toLowerCase(),
+                    ) ? (
+                      <div className="flex justify-center">
+                        {translatingIds[readingUpload.id] ? (
+                          <span className="text-[11px] text-muted-foreground">
+                            正在启动翻译…
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => void startTranslation(readingUpload.id)}
+                            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
+                          >
+                            <Languages className="size-3.5" />
+                            翻译为中文
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="text-center text-[11px] text-muted-foreground">
+                        非 EPUB / PDF / MOBI 文件，仅支持上传与 MCP 读取。
+                      </p>
+                    )}
+                  </>
+                ) : null}
+              </div>
+            ) : libraryCategory === "translated" ? (
               books.length === 0 ? (
                 <div className="px-4 py-10 text-center text-xs text-muted-foreground">
                   还没有翻译过的书籍
