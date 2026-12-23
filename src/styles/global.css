@@ -187,3 +187,20 @@
 .vfs-scroll::-webkit-scrollbar-thumb:hover {
   background: #7ab89f;
 }
+
+/* Keyboard focus ring for interactive controls (mouse clicks stay clean). */
+:where(a, button, input, textarea, select, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+/* Touch-friendly hit areas on narrow screens; desktop stays compact. */
+@media (max-width: 1023px) {
+  .touch-target,
+  [data-mobile-bar] button,
+  [data-mobile-nav] button,
+  [data-mobile-toc] button,
+  [data-reader-toolbar] button {
+    min-height: 2.5rem;
+  }
+}

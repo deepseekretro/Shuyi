@@ -29,15 +29,20 @@ import {
   FileVideo,
   Film,
   FolderOpen,
+  HelpCircle,
   Image as ImageIcon,
+  Keyboard,
   Languages,
+  ListTree,
   Loader2,
   Maximize2,
+  Menu,
   Minimize2,
   Minus,
   Plus,
   RefreshCw,
   Save,
+  Search,
   Sparkles,
   Trash2,
   Type,
@@ -55,6 +60,17 @@ import { HaloButton } from "@/components/ui/halo-button";
 import { HaloProgress } from "@/components/ui/halo-progress";
 import { PolishedToaster, showPolishedToast } from "@/components/ui/halo-toast";
 import { cn } from "@/lib/utils";
+import {
+  createUploadMeter,
+  filterTocChapters,
+  formatBytes,
+  formatEta,
+  formatUploadSpeed,
+  normalizeTocQuery,
+  summarizeImageProgress,
+  summarizeTextProgress,
+  type UploadMeterSnapshot,
+} from "@/lib/ux-helpers";
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -103,7 +119,12 @@ interface BookRecord {
   translatedDocuments: number;
   createdAt: string;
   updatedAt: string;
-  sourceType?: "epub" | "pdf";
+  sourceType?: "epub" | "pdf" | "mobi";
+  translatedImages?: string[];
+  skippedImages?: string[];
+  imageCount?: number;
+  imagesTranslated?: number;
+  imagesSkipped?: number;
   pdfLayout?: boolean;
   pdfPageCount?: number;
   translatedPdfFile?: string;
@@ -219,6 +240,7 @@ function uploadWithProgress<T>(
   url: string,
   form: FormData,
   onProgress: (loaded: number, total: number) => void,
+  onUploaded?: () => void,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -226,7 +248,10 @@ function uploadWithProgress<T>(
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) onProgress(event.loaded, event.total);
     };
-    xhr.upload.onload = () => onProgress(1, 1);
+    xhr.upload.onload = () => {
+      if (onUploaded) onUploaded();
+      else onProgress(1, 1);
+    };
     xhr.onload = () => {
       let data: (T & { ok?: boolean; error?: string }) | null = null;
       try {
@@ -274,16 +299,6 @@ async function waitForBookPreprocess(
     await new Promise((resolve) => window.setTimeout(resolve, 400));
   }
   throw new Error("解析超时，请稍后在书库中查看进度");
-}
-
-function formatBytes(n?: number | null): string {
-  if (n == null || !Number.isFinite(n) || n <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  const i = Math.min(
-    units.length - 1,
-    Math.floor(Math.log(n) / Math.log(1024)),
-  );
-  return `${(n / 1024 ** i).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
 function formatTime(iso?: string): string {
@@ -518,6 +533,312 @@ function EmptyState({
         <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
           {description}
         </p>
+      </div>
+    </div>
+  );
+}
+
+function BookProgressBreakdown({
+  book,
+  compact = false,
+  center = false,
+}: {
+  book: BookRecord;
+  compact?: boolean;
+  center?: boolean;
+}) {
+  const textProgress = summarizeTextProgress(book);
+  const imageProgress = summarizeImageProgress(book);
+  if (compact) {
+    return (
+      <div
+        className={cn(
+          "space-y-0.5 text-[10px] leading-snug text-muted-foreground",
+          center && "text-center",
+        )}
+        data-book-progress="compact"
+      >
+        <p className="font-mono tabular-nums" data-text-progress>
+          {textProgress.label}
+        </p>
+        {imageProgress.label ? (
+          <p
+            className="font-mono tabular-nums text-sky-700/90"
+            data-image-progress
+            title={`插图：已翻译 ${imageProgress.translated} 张，跳过 ${imageProgress.skipped} 张，待处理 ${imageProgress.pending} 张`}
+          >
+            {imageProgress.label}
+          </p>
+        ) : null}
+      </div>
+    );
+  }
+  return (
+    <div
+      className="space-y-1.5 rounded-lg border border-border/60 bg-muted/25 px-2.5 py-2"
+      data-book-progress="full"
+    >
+      <div className="space-y-1">
+        <div className="flex items-center justify-between gap-2 text-[10px]">
+          <span className="text-muted-foreground" data-text-progress>
+            {textProgress.label}
+          </span>
+          <span className="font-mono tabular-nums text-emerald-700">
+            {textProgress.percent}%
+          </span>
+        </div>
+        <div className="h-1 overflow-hidden rounded-full bg-muted">
+          <div
+            className="h-full rounded-full bg-emerald-400 transition-[width]"
+            style={{
+              width: `${Math.max(textProgress.percent > 0 ? 2 : 0, textProgress.percent)}%`,
+            }}
+          />
+        </div>
+      </div>
+      {imageProgress.label ? (
+        <div
+          className="space-y-1"
+          title={`插图：已翻译 ${imageProgress.translated} 张，跳过 ${imageProgress.skipped} 张，待处理 ${imageProgress.pending} 张`}
+        >
+          <div className="flex items-center justify-between gap-2 text-[10px]">
+            <span className="text-muted-foreground" data-image-progress>
+              {imageProgress.label}
+              {imageProgress.skipped > 0 ? (
+                <span className="ml-1 text-muted-foreground/80">
+                  （跳过 {imageProgress.skipped}）
+                </span>
+              ) : null}
+            </span>
+            <span className="font-mono tabular-nums text-sky-700">
+              {imageProgress.percent ?? 0}%
+            </span>
+          </div>
+          <div className="h-1 overflow-hidden rounded-full bg-muted">
+            <div
+              className="h-full rounded-full bg-sky-400 transition-[width]"
+              style={{
+                width: `${Math.max((imageProgress.percent ?? 0) > 0 ? 2 : 0, imageProgress.percent ?? 0)}%`,
+              }}
+            />
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function BookToc({
+  book,
+  fill = false,
+  activeFilePath,
+  activePdfBookId,
+  readingProgress,
+  onOpenPdf,
+  onOpenTocFile,
+  onOpenChapter,
+}: {
+  book: BookRecord;
+  fill?: boolean;
+  activeFilePath?: string | null;
+  activePdfBookId?: string | null;
+  readingProgress?: ReadingProgress | null;
+  onOpenPdf: (book: BookRecord, variant?: PdfVariant) => void;
+  onOpenTocFile: (book: BookRecord) => void;
+  onOpenChapter: (book: BookRecord, chapter: ChapterRecord) => void;
+}) {
+  const [query, setQuery] = useState("");
+  useEffect(() => {
+    setQuery("");
+  }, [book.id]);
+  const normalizedQuery = normalizeTocQuery(query);
+  const filteredChapters = useMemo(
+    () => filterTocChapters(book.chapters, query),
+    [book.chapters, query],
+  );
+  const lastReadId =
+    readingProgress?.kind === "chapter" ? readingProgress.chapterId : undefined;
+  const clearSearch = () => setQuery("");
+
+  return (
+    <div
+      data-book-toc={book.id}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && query) {
+          event.preventDefault();
+          event.stopPropagation();
+          setQuery("");
+        }
+      }}
+      className={cn(
+        fill ? "flex h-full min-h-0 flex-col gap-0.5" : "space-y-0.5",
+      )}
+    >
+      {book.sourceType === "pdf" ? (
+        <div
+          className={cn(
+            "mb-1 space-y-0.5 border-b border-border/50 pb-1",
+            fill && "shrink-0",
+          )}
+        >
+          <button
+            type="button"
+            onClick={() => onOpenPdf(book)}
+            className={cn(
+              "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] font-medium transition-colors hover:bg-muted",
+              activePdfBookId === book.id
+                ? "bg-emerald-100/70 text-emerald-900"
+                : "text-foreground",
+            )}
+          >
+            <FileText className="size-3 shrink-0 text-emerald-600" />
+            {book.translatedPdfFile ? "阅读版式译文 PDF" : "阅读原文 PDF"}
+            {book.pdfPageCount ? (
+              <span className="ml-auto font-mono text-[10px] text-muted-foreground">
+                {book.pdfPageCount} 页
+              </span>
+            ) : null}
+          </button>
+          {book.translatedPdfFile ? (
+            <button
+              type="button"
+              onClick={() => onOpenPdf(book, "original")}
+              className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] text-sky-800 transition-colors hover:bg-sky-50"
+            >
+              <FileText className="size-3 shrink-0 text-sky-600" />
+              阅读原文 PDF
+            </button>
+          ) : null}
+          {book.pdfBuildError ? (
+            <p className="px-2 py-0.5 text-[10px] leading-snug text-amber-700">
+              译文 PDF 生成失败：{book.pdfBuildError}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+      <button
+        type="button"
+        onClick={() => onOpenTocFile(book)}
+        className={cn(
+          "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] font-medium transition-colors hover:bg-muted",
+          activeFilePath === `/library/${book.id}/toc.md`
+            ? "bg-emerald-100/70 text-emerald-900"
+            : "text-foreground",
+          fill && "shrink-0",
+        )}
+      >
+        <FileText className="size-3 shrink-0 text-emerald-600" />
+        目录 · toc.md
+      </button>
+      {book.chapters.length > 0 ? (
+        <div className={cn("space-y-1 px-0.5 pb-1", fill && "shrink-0")}>
+          <div className="relative flex items-center">
+            <Search
+              className="pointer-events-none absolute left-3 size-3.5 text-muted-foreground lg:left-2.5 lg:size-3"
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="搜索目录（中文 / English）"
+              aria-label={`搜索《${book.titleZh || book.title}》目录`}
+              data-toc-search
+              className="h-10 w-full rounded-lg border border-border/80 bg-card/80 pr-11 pl-9 text-xs text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus:border-ring focus:ring-2 focus:ring-ring/20 lg:h-8 lg:pr-8 lg:pl-7 lg:text-[11px]"
+            />
+            {query ? (
+              <button
+                type="button"
+                onClick={clearSearch}
+                aria-label="清除目录搜索"
+                title="清除搜索（Esc）"
+                className="absolute right-0 inline-flex size-10 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground lg:size-7"
+              >
+                <X className="size-4 lg:size-3.5" />
+              </button>
+            ) : null}
+          </div>
+          {normalizedQuery ? (
+            <p
+              className="px-1 text-[10px] text-muted-foreground"
+              data-toc-result-count
+              role="status"
+              aria-live="polite"
+            >
+              {filteredChapters.length > 0
+                ? `找到 ${filteredChapters.length} / ${book.chapters.length} 章`
+                : `没有匹配的章节（0 / ${book.chapters.length}）`}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+      <div
+        data-toc-list
+        className={cn(
+          "vfs-scroll space-y-0.5 overflow-y-auto pr-1",
+          fill ? "min-h-0 flex-1" : "max-h-[min(55vh,520px)]",
+        )}
+      >
+        {normalizedQuery && filteredChapters.length === 0 ? (
+          <div
+            className="flex min-h-[140px] flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-border/70 bg-card/40 px-3 py-6 text-center"
+            data-toc-empty
+          >
+            <Search className="size-4 text-muted-foreground" />
+            <p className="text-[11px] font-medium text-foreground">
+              没有匹配的章节
+            </p>
+            <p className="text-[10px] leading-relaxed text-muted-foreground">
+              试试其他关键词，或按 Esc 清空搜索
+            </p>
+            <button
+              type="button"
+              onClick={clearSearch}
+              className="touch-target mt-1 inline-flex h-10 cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-card px-3 text-[10px] font-medium text-foreground transition-colors hover:bg-muted lg:h-7"
+            >
+              清空搜索
+            </button>
+          </div>
+        ) : (
+          filteredChapters.map((chapter) => {
+            const chapterPath = `/library/${book.id}/chapters/${chapter.id}.md`;
+            const active = activeFilePath === chapterPath;
+            const lastRead = lastReadId === chapter.id;
+            return (
+              <button
+                key={chapter.id}
+                type="button"
+                data-last-read={lastRead ? "true" : undefined}
+                data-toc-chapter={chapter.id}
+                onClick={() => onOpenChapter(book, chapter)}
+                className={cn(
+                  "touch-target flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] transition-colors hover:bg-muted",
+                  active
+                    ? "bg-emerald-100/70 font-medium text-emerald-900"
+                    : lastRead
+                      ? "bg-emerald-50/70 text-emerald-900"
+                      : "text-foreground/85",
+                )}
+              >
+                <span className="w-6 shrink-0 text-right font-mono text-[10px] text-muted-foreground">
+                  {chapter.index}
+                </span>
+                <span className="min-w-0 flex-1 truncate">{chapter.title}</span>
+                {lastRead && !active ? (
+                  <span className="shrink-0 rounded-full bg-emerald-100 px-1.5 py-0.5 text-[9px] font-medium text-emerald-700">
+                    上次读到
+                  </span>
+                ) : null}
+                {chapter.status && chapter.status !== "done" ? (
+                  <span
+                    className="size-1.5 shrink-0 rounded-full bg-amber-400"
+                    title="待翻译"
+                  />
+                ) : null}
+              </button>
+            );
+          })
+        )}
       </div>
     </div>
   );
@@ -1004,10 +1325,19 @@ export default function ShuyiApp() {
   const [uploadProcessProgress, setUploadProcessProgress] = useState<number | null>(null);
   const [uploadingName, setUploadingName] = useState<string | null>(null);
   const [uploadingSize, setUploadingSize] = useState(0);
+  const [uploadMetrics, setUploadMetrics] = useState<UploadMeterSnapshot | null>(
+    null,
+  );
+  const uploadMeterRef = useRef<ReturnType<typeof createUploadMeter> | null>(
+    null,
+  );
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
   const [mcpDialogOpen, setMcpDialogOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [mobileTocOpen, setMobileTocOpen] = useState(false);
   const [glossaryBookId, setGlossaryBookId] = useState<string | null>(null);
   const [glossaryCounts, setGlossaryCounts] = useState<Record<string, number>>({});
   const [origin, setOrigin] = useState("");
@@ -1446,6 +1776,8 @@ export default function ShuyiApp() {
   const loadBookToc = useCallback(
     async (bookId: string) => {
       setReaderOpen(true);
+      setMobileNavOpen(false);
+      setMobileTocOpen(false);
       setTocJumpTick((tick) => tick + 1);
       const dir = `/library/${bookId}`;
       const toc = `${dir}/toc.md`;
@@ -1518,6 +1850,16 @@ export default function ShuyiApp() {
     setUploadProcessLabel(null);
     setUploadProcessProgress(null);
     setUploadStage("uploading");
+    const meter = createUploadMeter();
+    uploadMeterRef.current = meter;
+    const initialTotal = file.size > 0 ? file.size : 0;
+    setUploadMetrics({
+      loaded: 0,
+      total: initialTotal,
+      percent: 0,
+      bytesPerSecond: null,
+      etaSeconds: null,
+    });
     let phase: "uploading" | "processing" = "uploading";
     try {
       const form = new FormData();
@@ -1532,16 +1874,31 @@ export default function ShuyiApp() {
           message: string;
           error?: string;
         };
-      }>("/api/upload", form, (loaded, total) => {
-        const pct =
-          total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
-        setUploadProgress(pct);
-        if (pct >= 100) {
+      }>(
+        "/api/upload",
+        form,
+        (loaded, total) => {
+          const safeTotal = file.size > 0 ? file.size : total;
+          const snapshot = meter.update(loaded, safeTotal);
+          setUploadMetrics(snapshot);
+          setUploadProgress(snapshot.percent);
+        },
+        () => {
           phase = "processing";
+          const last = meter.snapshot();
+          const finalTotal = file.size > 0 ? file.size : last.total;
+          setUploadMetrics({
+            loaded: finalTotal,
+            total: finalTotal,
+            percent: 100,
+            bytesPerSecond: last.bytesPerSecond,
+            etaSeconds: 0,
+          });
+          setUploadProgress(100);
           setUploadStage("processing");
           setUploadProcessLabel("正在保存文件…");
-        }
-      });
+        },
+      );
       setUploads((prev) => [
         data.file,
         ...prev.filter((item) => item.id !== data.file.id),
@@ -1592,8 +1949,11 @@ export default function ShuyiApp() {
         rimVariant: "destructive",
       });
     } finally {
+      meter.reset();
+      uploadMeterRef.current = null;
       setUploading(false);
       setUploadProgress(null);
+      setUploadMetrics(null);
       setUploadStage("idle");
       setUploadProcessLabel(null);
       setUploadProcessProgress(null);
@@ -1678,17 +2038,25 @@ export default function ShuyiApp() {
         progress: number;
         translated: number;
         total: number;
+        textLabel: string;
+        imageLabel: string | null;
+        imagePercent: number | null;
         message?: string;
       }
     >();
     for (const book of books) {
       if (book.status !== "translating") continue;
+      const text = summarizeTextProgress(book);
+      const images = summarizeImageProgress(book);
       jobs.set(book.id, {
         id: book.id,
         title: book.titleZh || book.title,
         progress: Math.max(0, Math.min(100, book.progress || 0)),
-        translated: book.translatedDocuments || 0,
-        total: book.totalDocuments || 0,
+        translated: text.translated,
+        total: text.total,
+        textLabel: text.label,
+        imageLabel: images.label,
+        imagePercent: images.percent,
         message: book.message,
       });
     }
@@ -1696,12 +2064,21 @@ export default function ShuyiApp() {
       if (!busy || jobs.has(id)) continue;
       const book = bookById.get(id);
       const upload = uploads.find((item) => item.id === id);
+      const text = book
+        ? summarizeTextProgress(book)
+        : { translated: 0, total: 0, label: "正文 0/0 章" };
+      const images = book
+        ? summarizeImageProgress(book)
+        : { label: null, percent: null };
       jobs.set(id, {
         id,
         title: book?.titleZh || book?.title || upload?.name || id,
         progress: Math.max(0, Math.min(100, book?.progress || 0)),
-        translated: book?.translatedDocuments || 0,
-        total: book?.totalDocuments || 0,
+        translated: text.translated,
+        total: text.total,
+        textLabel: text.label,
+        imageLabel: images.label,
+        imagePercent: images.percent,
         message: book?.message ?? "正在启动翻译…",
       });
     }
@@ -1716,6 +2093,8 @@ export default function ShuyiApp() {
       );
       setExpandedBookId(bookId);
       setReaderOpen(true);
+      setMobileNavOpen(false);
+      setMobileTocOpen(false);
       lastSidebarTocBookRef.current = null;
       setSidebarTocScrollTick((tick) => tick + 1);
       setTocJumpTick((tick) => tick + 1);
@@ -1772,6 +2151,8 @@ export default function ShuyiApp() {
       setSelectedBookId(book.id);
       setSelectedUploadId(null);
       setExpandedBookId(isSame ? null : book.id);
+      setMobileNavOpen(false);
+      setMobileTocOpen(false);
     },
     [expandedBookId],
   );
@@ -1783,6 +2164,8 @@ export default function ShuyiApp() {
       setSelectedUploadId(upload.id);
       setSelectedBookId(book ? book.id : null);
       setExpandedBookId(isSame ? null : upload.id);
+      setMobileNavOpen(false);
+      setMobileTocOpen(false);
     },
     [bookById, expandedBookId],
   );
@@ -1793,6 +2176,8 @@ export default function ShuyiApp() {
       setSelectedUploadId(null);
       setExpandedBookId(book.id);
       setReaderOpen(true);
+      setMobileNavOpen(false);
+      setMobileTocOpen(false);
       void visitReaderTarget({
         kind: "file",
         path: `/library/${book.id}/chapters/${chapter.id}.md`,
@@ -1806,6 +2191,8 @@ export default function ShuyiApp() {
       setSelectedBookId(book.id);
       setSelectedUploadId(null);
       setReaderOpen(true);
+      setMobileNavOpen(false);
+      setMobileTocOpen(false);
       setTocJumpTick((tick) => tick + 1);
       void visitReaderTarget({
         kind: "file",
@@ -1832,6 +2219,8 @@ export default function ShuyiApp() {
       setSelectedUploadId(null);
       setExpandedBookId(book.id);
       setReaderOpen(true);
+      setMobileNavOpen(false);
+      setMobileTocOpen(false);
       void visitReaderTarget({
         kind: "pdf",
         path: `/library/${book.id}/pdf`,
@@ -1887,6 +2276,8 @@ export default function ShuyiApp() {
     captureChapterProgress(true);
     exitReaderFullscreen();
     setReaderOpen(false);
+    setMobileTocOpen(false);
+    setMobileNavOpen(false);
   }, [captureChapterProgress, exitReaderFullscreen]);
 
   useEffect(() => {
@@ -2069,20 +2460,42 @@ export default function ShuyiApp() {
   nextChapterRef.current = nextChapter;
 
   useEffect(() => {
-    if (!uploadDialogOpen && !mcpDialogOpen) return;
+    if (
+      !uploadDialogOpen &&
+      !mcpDialogOpen &&
+      !helpOpen &&
+      !mobileNavOpen &&
+      !mobileTocOpen
+    ) {
+      return;
+    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      if (mobileNavOpen || mobileTocOpen) {
+        event.preventDefault();
+        setMobileNavOpen(false);
+        setMobileTocOpen(false);
+        return;
+      }
       event.preventDefault();
-      if (!uploading) setUploadDialogOpen(false);
+      if (helpOpen) setHelpOpen(false);
+      if (uploadDialogOpen && !uploading) setUploadDialogOpen(false);
       setMcpDialogOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [uploadDialogOpen, mcpDialogOpen, uploading]);
+  }, [
+    uploadDialogOpen,
+    mcpDialogOpen,
+    helpOpen,
+    mobileNavOpen,
+    mobileTocOpen,
+    uploading,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (uploadDialogOpen || mcpDialogOpen) return;
+      if (uploadDialogOpen || mcpDialogOpen || helpOpen) return;
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -2090,6 +2503,16 @@ export default function ShuyiApp() {
           target.tagName === "TEXTAREA" ||
           target.isContentEditable)
       ) {
+        return;
+      }
+      if (
+        event.key === "?" &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey
+      ) {
+        event.preventDefault();
+        setHelpOpen(true);
         return;
       }
       if (event.key === "Escape" && readerFullscreen) {
@@ -2137,6 +2560,7 @@ export default function ShuyiApp() {
   }, [
     uploadDialogOpen,
     mcpDialogOpen,
+    helpOpen,
     readerOpen,
     readerFullscreen,
     activeFile,
@@ -2187,6 +2611,24 @@ export default function ShuyiApp() {
     ? (uploads.find((upload) => upload.id === readingBook.id) ?? null)
     : detailUpload;
 
+  const renderListPlaceholder = (loadingNow: boolean, emptyText: string) => (
+    <div
+      role="status"
+      aria-live="polite"
+      data-list-placeholder
+      className="flex flex-col items-center justify-center gap-2 px-4 py-10 text-center text-xs text-muted-foreground"
+    >
+      {loadingNow ? (
+        <>
+          <RefreshCw className="size-4 animate-spin text-emerald-600" />
+          <span>正在加载…</span>
+        </>
+      ) : (
+        <span>{emptyText}</span>
+      )}
+    </div>
+  );
+
   const renderBookStatus = (book: BookRecord) => (
     <span
       className={cn(
@@ -2235,119 +2677,36 @@ export default function ShuyiApp() {
   };
 
   const renderBookToc = (book: BookRecord, fill = false) => (
-    <div
-      data-book-toc={book.id}
-      className={cn(
-        fill ? "flex h-full min-h-0 flex-col gap-0.5" : "space-y-0.5",
-      )}
-    >
-      {book.sourceType === "pdf" ? (
-        <div
-          className={cn(
-            "mb-1 space-y-0.5 border-b border-border/50 pb-1",
-            fill && "shrink-0",
-          )}
-        >
-          <button
-            type="button"
-            onClick={() => openPdfReader(book)}
-            className={cn(
-              "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] font-medium transition-colors hover:bg-muted",
-              activePdf?.bookId === book.id
-                ? "bg-emerald-100/70 text-emerald-900"
-                : "text-foreground",
-            )}
-          >
-            <FileText className="size-3 shrink-0 text-emerald-600" />
-            {book.translatedPdfFile ? "阅读版式译文 PDF" : "阅读原文 PDF"}
-            {book.pdfPageCount ? (
-              <span className="ml-auto font-mono text-[10px] text-muted-foreground">
-                {book.pdfPageCount} 页
-              </span>
-            ) : null}
-          </button>
-          {book.translatedPdfFile ? (
-            <button
-              type="button"
-              onClick={() => openPdfReader(book, "original")}
-              className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] text-sky-800 transition-colors hover:bg-sky-50"
-            >
-              <FileText className="size-3 shrink-0 text-sky-600" />
-              阅读原文 PDF
-            </button>
-          ) : null}
-          {book.pdfBuildError ? (
-            <p className="px-2 py-0.5 text-[10px] leading-snug text-amber-700">
-              译文 PDF 生成失败：{book.pdfBuildError}
-            </p>
-          ) : null}
-        </div>
-      ) : null}
-      <button
-        type="button"
-        onClick={() => openBookTocFile(book)}
-        className={cn(
-          "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] font-medium transition-colors hover:bg-muted",
-          activeFile?.path === `/library/${book.id}/toc.md`
-            ? "bg-emerald-100/70 text-emerald-900"
-            : "text-foreground",
-          fill && "shrink-0",
-        )}
-      >
-        <FileText className="size-3 shrink-0 text-emerald-600" />
-        目录 · toc.md
-      </button>
-      <div
-        className={cn(
-          "vfs-scroll space-y-0.5 overflow-y-auto pr-1",
-          fill ? "min-h-0 flex-1" : "max-h-[min(55vh,520px)]",
-        )}
-      >
-        {book.chapters.map((chapter) => {
-          const chapterPath = `/library/${book.id}/chapters/${chapter.id}.md`;
-          const active = activeFile?.path === chapterPath;
-          const savedProgress = readingProgress[book.id];
-          const lastRead =
-            savedProgress?.kind === "chapter" &&
-            savedProgress.chapterId === chapter.id;
-          return (
-            <button
-              key={chapter.id}
-              type="button"
-              data-last-read={lastRead ? "true" : undefined}
-              onClick={() => openChapter(book, chapter)}
-              className={cn(
-                "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] transition-colors hover:bg-muted",
-                active
-                  ? "bg-emerald-100/70 font-medium text-emerald-900"
-                  : lastRead
-                    ? "bg-emerald-50/70 text-emerald-900"
-                    : "text-foreground/85",
-              )}
-            >
-              <span className="w-6 shrink-0 text-right font-mono text-[10px] text-muted-foreground">
-                {chapter.index}
-              </span>
-              <span className="min-w-0 flex-1 truncate">{chapter.title}</span>
-              {lastRead && !active ? (
-                <span className="shrink-0 rounded-full bg-emerald-100 px-1.5 py-0.5 text-[9px] font-medium text-emerald-700">
-                  上次读到
-                </span>
-              ) : null}
-              {chapter.status && chapter.status !== "done" ? (
-                <span
-                  className="size-1.5 shrink-0 rounded-full bg-amber-400"
-                  title="待翻译"
-                />
-              ) : null}
-            </button>
-          );
-        })}
-      </div>
-    </div>
+    <BookToc
+      key={book.id}
+      book={book}
+      fill={fill}
+      activeFilePath={activeFile?.path ?? null}
+      activePdfBookId={activePdf?.bookId ?? null}
+      readingProgress={readingProgress[book.id] ?? null}
+      onOpenPdf={openPdfReader}
+      onOpenTocFile={openBookTocFile}
+      onOpenChapter={(targetBook, chapter) => {
+        setMobileTocOpen(false);
+        openChapter(targetBook, chapter);
+      }}
+    />
   );
 
   /* ----------------------------- render --------------------------- */
+
+  const uploadSpeedText = uploadMetrics
+    ? formatUploadSpeed(uploadMetrics.bytesPerSecond)
+    : "";
+  const uploadEtaText =
+    uploadMetrics && uploadMetrics.bytesPerSecond != null
+      ? formatEta(uploadMetrics.etaSeconds)
+      : "";
+  const uploadLoadedBytes = uploadMetrics?.loaded ?? 0;
+  const uploadTotalBytes =
+    uploadMetrics && uploadMetrics.total > 0
+      ? uploadMetrics.total
+      : uploadingSize;
 
   const showMinimizedProgressBar =
     translationJobs.length > 0 && progressMinimized;
@@ -2375,16 +2734,103 @@ export default function ShuyiApp() {
 
       <PolishedToaster position="top-right" theme="light" />
 
+      {/* Mobile top bar */}
+      <header
+        data-mobile-bar
+        className="flex shrink-0 items-center gap-1.5 border-b border-border/70 bg-card/85 px-2 py-1.5 lg:hidden"
+      >
+        <button
+          type="button"
+          onClick={() => setMobileNavOpen(true)}
+          aria-label="打开书库分类"
+          aria-expanded={mobileNavOpen}
+          title="书库分类"
+          className="inline-flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-border/80 bg-card/70 text-foreground transition-colors hover:bg-muted"
+        >
+          <Menu className="size-4" />
+        </button>
+        <div className="min-w-0 flex-1 px-1">
+          <p className="truncate text-xs font-semibold">
+            {readerOpen
+              ? activeFile
+                ? (activeFile.chapterTitle ?? activeFile.displayName)
+                : activePdf
+                  ? (activeBook?.titleZh ?? activeBook?.title ?? "PDF 阅读器")
+                  : (detailBook?.titleZh ?? detailUpload?.name ?? "阅读")
+              : libraryCategory === "uploads"
+                ? "上传的书籍"
+                : "翻译过的书籍"}
+          </p>
+          <p className="truncate text-[10px] text-muted-foreground">
+            {readerOpen
+              ? readingBook
+                ? `${readingBook.titleZh} · ${readingBook.chapters.length} 章`
+                : "阅读"
+              : "书译 · 上传 · 译书 · MCP"}
+          </p>
+        </div>
+        {readerOpen ? (
+          <button
+            type="button"
+            onClick={() => setMobileTocOpen(true)}
+            aria-label="打开书籍目录"
+            aria-expanded={mobileTocOpen}
+            title="目录"
+            className="inline-flex h-10 shrink-0 cursor-pointer items-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
+          >
+            <ListTree className="size-4" />
+            目录
+          </button>
+        ) : null}
+        <button
+          type="button"
+          onClick={() => setUploadDialogOpen(true)}
+          aria-label="上传文件"
+          title="上传文件"
+          className="inline-flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        >
+          <Upload className="size-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setHelpOpen(true)}
+          aria-label="快捷键与帮助"
+          title="快捷键与帮助（?）"
+          className="inline-flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        >
+          <HelpCircle className="size-4" />
+        </button>
+      </header>
+
+      {mobileNavOpen || mobileTocOpen ? (
+        <div
+          className="fixed inset-0 z-[80] bg-foreground/25 backdrop-blur-sm lg:hidden"
+          aria-hidden="true"
+          data-mobile-backdrop
+          onClick={() => {
+            setMobileNavOpen(false);
+            setMobileTocOpen(false);
+          }}
+        />
+      ) : null}
+
       <div
         className={cn(
-          "grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-rows-[minmax(0,1fr)] lg:overflow-hidden",
+          "flex min-h-0 flex-1 flex-col overflow-hidden lg:grid lg:grid-rows-[minmax(0,1fr)]",
           readerOpen
             ? "lg:grid-cols-[220px_340px_minmax(0,1fr)] xl:grid-cols-[240px_380px_minmax(0,1fr)]"
             : "lg:grid-cols-[220px_minmax(0,1fr)] xl:grid-cols-[240px_minmax(0,1fr)]",
         )}
       >
         {/* Left column: categories and actions */}
-        <aside className="flex min-h-0 flex-col border-b border-border/70 bg-muted/25 lg:border-r lg:border-b-0">
+        <aside
+          data-mobile-nav
+          aria-label="书库分类与操作"
+          className={cn(
+            "fixed inset-y-0 left-0 z-[90] flex min-h-0 w-[84vw] max-w-[300px] flex-col border-r border-border/70 bg-muted shadow-xl transition-transform duration-200 lg:static lg:inset-auto lg:z-auto lg:w-auto lg:max-w-none lg:translate-x-0 lg:border-b-0 lg:bg-muted/25 lg:shadow-none",
+            mobileNavOpen ? "translate-x-0" : "-translate-x-full",
+          )}
+        >
           <div className="flex shrink-0 items-center gap-2.5 border-b border-border/60 bg-card/60 px-3 py-2.5">
             <div className="relative flex size-8 shrink-0 items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-600 shadow-sm">
               <BookOpen className="size-4" />
@@ -2403,6 +2849,26 @@ export default function ShuyiApp() {
             >
               {health?.ok ? "在线" : health ? "离线" : "…"}
             </HaloBadge>
+            <button
+              type="button"
+              onClick={() => {
+                setHelpOpen(true);
+                setMobileNavOpen(false);
+              }}
+              aria-label="快捷键与帮助"
+              title="快捷键与帮助（?）"
+              className="hidden size-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground lg:inline-flex"
+            >
+              <HelpCircle className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(false)}
+              aria-label="关闭书库分类"
+              className="inline-flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground lg:hidden"
+            >
+              <X className="size-4" />
+            </button>
           </div>
 
           <div className="shrink-0 border-b border-border/50 px-2 py-2">
@@ -2412,7 +2878,10 @@ export default function ShuyiApp() {
             <nav className="space-y-0.5">
               <button
                 type="button"
-                onClick={() => setLibraryCategory("uploads")}
+                onClick={() => {
+                  setLibraryCategory("uploads");
+                  setMobileNavOpen(false);
+                }}
                 className={cn(
                   "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
                   libraryCategory === "uploads"
@@ -2435,7 +2904,10 @@ export default function ShuyiApp() {
               </button>
               <button
                 type="button"
-                onClick={() => setLibraryCategory("translated")}
+                onClick={() => {
+                  setLibraryCategory("translated");
+                  setMobileNavOpen(false);
+                }}
                 className={cn(
                   "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
                   libraryCategory === "translated"
@@ -2540,12 +3012,9 @@ export default function ShuyiApp() {
                     </p>
                     <div className="flex flex-wrap items-center justify-center gap-1 pt-0.5">
                       {renderBookStatus(readingBook)}
-                      {readingBook.status === "translating" ? (
-                        <span className="text-[10px] text-muted-foreground">
-                          {readingBook.translatedDocuments}/
-                          {readingBook.totalDocuments || "?"} 章
-                        </span>
-                      ) : null}
+                    </div>
+                    <div className="pt-1">
+                      <BookProgressBreakdown book={readingBook} compact center />
                     </div>
                     {readingProgress[readingBook.id] ? (
                       <div className="space-y-1 pt-1.5 text-left">
@@ -2643,7 +3112,10 @@ export default function ShuyiApp() {
             <HaloButton
               type="button"
               className="w-full"
-              onClick={() => setUploadDialogOpen(true)}
+              onClick={() => {
+                setMobileNavOpen(false);
+                setUploadDialogOpen(true);
+              }}
             >
               <Upload className="size-4" />
               上传文件
@@ -2651,7 +3123,10 @@ export default function ShuyiApp() {
             <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
-                onClick={() => setMcpDialogOpen(true)}
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  setMcpDialogOpen(true);
+                }}
                 className="inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-md border border-border/80 bg-card/70 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
               >
                 <Sparkles className="size-3" />
@@ -2705,7 +3180,19 @@ export default function ShuyiApp() {
         </aside>
 
         {/* Middle column: books in the selected category */}
-        <section className="flex max-h-[55vh] min-h-0 flex-col border-b border-border/70 bg-card/50 lg:max-h-none lg:border-r lg:border-b-0">
+        <section
+          data-mobile-toc={readerOpen ? "true" : undefined}
+          aria-label={readerOpen ? "书籍目录" : "书籍列表"}
+          className={cn(
+            "min-h-0 flex-col border-border/70 bg-card/50 lg:flex lg:border-r lg:border-b-0",
+            readerOpen
+              ? cn(
+                  "fixed inset-y-0 left-0 z-[90] flex w-[88vw] max-w-[360px] flex-col border-r bg-card shadow-xl transition-transform duration-200 lg:static lg:inset-auto lg:z-auto lg:w-auto lg:max-w-none lg:translate-x-0 lg:shadow-none",
+                  mobileTocOpen ? "translate-x-0" : "-translate-x-full",
+                )
+              : "flex flex-1 overflow-hidden lg:max-h-none",
+          )}
+        >
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-muted/30 px-3 py-2">
             {readerOpen ? (
               <>
@@ -2725,15 +3212,25 @@ export default function ShuyiApp() {
                         : "选择一本书开始阅读"}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={closeReader}
-                  title="返回书库"
-                  className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-card/70 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
-                >
-                  <ChevronLeft className="size-3.5" />
-                  书库
-                </button>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setMobileTocOpen(false)}
+                    aria-label="关闭目录"
+                    className="inline-flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground lg:hidden"
+                  >
+                    <X className="size-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={closeReader}
+                    title="返回书库"
+                    className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-card/70 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+                  >
+                    <ChevronLeft className="size-3.5" />
+                    书库
+                  </button>
+                </div>
               </>
             ) : (
               <>
@@ -2786,9 +3283,7 @@ export default function ShuyiApp() {
             <div className="vfs-scroll min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
               {libraryCategory === "translated" ? (
                 books.length === 0 ? (
-                  <div className="px-4 py-10 text-center text-xs text-muted-foreground">
-                    还没有翻译过的书籍
-                  </div>
+                  renderListPlaceholder(booksLoading, "还没有翻译过的书籍")
                 ) : (
                   <div className="grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-3">
                     {books.map((book) => {
@@ -2825,6 +3320,7 @@ export default function ShuyiApp() {
                               {book.authorZh || book.author || book.title}
                             </p>
                             {renderBookReadingProgress(book.id)}
+                            <BookProgressBreakdown book={book} compact />
                             <div className="mt-auto flex items-center justify-between gap-1.5 pt-1.5">
                               {renderBookStatus(book)}
                               {book.status === "done" ? (
@@ -2861,8 +3357,7 @@ export default function ShuyiApp() {
                                 </button>
                               ) : (
                                 <span className="text-[10px] text-muted-foreground">
-                                  {book.translatedDocuments}/
-                                  {book.totalDocuments || "?"} 章
+                                  翻译中…
                                 </span>
                               )}
                             </div>
@@ -2873,9 +3368,7 @@ export default function ShuyiApp() {
                   </div>
                 )
               ) : uploads.length === 0 ? (
-                <div className="px-4 py-10 text-center text-xs text-muted-foreground">
-                  还没有上传的书籍
-                </div>
+                renderListPlaceholder(uploadsLoading, "还没有上传的书籍")
               ) : (
                 <div className="grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-3">
                   {uploads.map((upload) => {
@@ -2924,6 +3417,9 @@ export default function ShuyiApp() {
                             {upload.name}
                           </p>
                           {book ? renderBookReadingProgress(book.id) : null}
+                          {book ? (
+                            <BookProgressBreakdown book={book} compact />
+                          ) : null}
                           <div className="mt-auto flex items-center justify-between gap-1.5 pt-1.5">
                             {book ? (
                               renderBookStatus(book)
@@ -3034,9 +3530,7 @@ export default function ShuyiApp() {
               )
             ) : libraryCategory === "translated" ? (
               books.length === 0 ? (
-                <div className="px-4 py-10 text-center text-xs text-muted-foreground">
-                  还没有翻译过的书籍
-                </div>
+                renderListPlaceholder(booksLoading, "还没有翻译过的书籍")
               ) : (
                 books.map((book) => {
                   const expanded = expandedBookId === book.id;
@@ -3081,12 +3575,9 @@ export default function ShuyiApp() {
                           </p>
                           <div className="mt-1 flex items-center gap-1.5">
                             {renderBookStatus(book)}
-                            {book.status === "translating" ? (
-                              <span className="truncate text-[10px] text-muted-foreground">
-                                {book.translatedDocuments}/
-                                {book.totalDocuments || "?"} 章
-                              </span>
-                            ) : null}
+                          </div>
+                          <div className="mt-0.5">
+                            <BookProgressBreakdown book={book} compact />
                           </div>
                         </div>
                       </button>
@@ -3120,9 +3611,7 @@ export default function ShuyiApp() {
                 })
               )
             ) : uploads.length === 0 ? (
-              <div className="px-4 py-10 text-center text-xs text-muted-foreground">
-                还没有上传的书籍
-              </div>
+              renderListPlaceholder(uploadsLoading, "还没有上传的书籍")
             ) : (
               uploads.map((upload) => {
                 const book = bookById.get(upload.id);
@@ -3191,6 +3680,11 @@ export default function ShuyiApp() {
                             </span>
                           ) : null}
                         </div>
+                        {book ? (
+                          <div className="mt-1">
+                            <BookProgressBreakdown book={book} compact />
+                          </div>
+                        ) : null}
                       </div>
                     </button>
                     {expanded ? (
@@ -3249,12 +3743,15 @@ export default function ShuyiApp() {
         <div
           ref={readerCardRef}
           className={cn(
-            "flex h-[72vh] min-h-0 min-w-0 flex-col bg-card/30 lg:h-full",
+            "flex min-h-0 min-w-0 flex-1 flex-col bg-card/30 lg:h-full",
             readerFullscreen &&
-              "fixed inset-0 z-[100] h-screen w-screen bg-background",
+              "fixed inset-0 z-[100] h-dvh w-screen flex-none bg-background",
           )}
         >
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-muted/25 px-3 py-2">
+          <div
+            data-reader-toolbar
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-muted/25 px-3 py-2"
+          >
             <div className="flex min-w-0 flex-1 items-center gap-2">
               <button
                 type="button"
@@ -3577,10 +4074,14 @@ export default function ShuyiApp() {
                         {renderBookStatus(detailBook)}
                         {detailBook.status === "translating" ? (
                           <span className="text-[11px] text-muted-foreground">
-                            {detailBook.translatedDocuments}/
-                            {detailBook.totalDocuments || "?"} 章 · 进度见右下角浮动层
+                            进度见右下角浮动层
                           </span>
                         ) : null}
+                      </div>
+                    ) : null}
+                    {detailBook ? (
+                      <div className="pt-1">
+                        <BookProgressBreakdown book={detailBook} />
                       </div>
                     ) : null}
                     {detailBook ? renderBookReadingProgress(detailBook.id) : null}
@@ -3757,10 +4258,21 @@ export default function ShuyiApp() {
                   <span className="truncate">
                     {job.message ?? "正在翻译…"}
                   </span>
-                  <span className="shrink-0 font-mono">
-                    {job.translated}/{job.total || "?"} 章
+                  <span className="shrink-0 font-mono tabular-nums">
+                    {job.textLabel}
                   </span>
                 </div>
+                {job.imageLabel ? (
+                  <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
+                    <span className="truncate">插图翻译</span>
+                    <span className="shrink-0 font-mono tabular-nums text-sky-700">
+                      {job.imageLabel}
+                      {job.imagePercent != null
+                        ? ` · ${job.imagePercent}%`
+                        : ""}
+                    </span>
+                  </div>
+                ) : null}
               </div>
             ))}
           </div>
@@ -3809,8 +4321,13 @@ export default function ShuyiApp() {
                   {job.progress}%
                 </span>
                 <span className="hidden font-mono text-[10px] text-muted-foreground md:inline">
-                  {job.translated}/{job.total || "?"} 章
+                  {job.textLabel}
                 </span>
+                {job.imageLabel ? (
+                  <span className="hidden font-mono text-[10px] text-sky-700 lg:inline">
+                    {job.imageLabel}
+                  </span>
+                ) : null}
               </div>
             ))}
           </div>
@@ -3830,7 +4347,7 @@ export default function ShuyiApp() {
       {/* Upload dialog */}
       {uploadDialogOpen ? (
         <div
-          className="fixed inset-0 z-[140] flex items-center justify-center bg-foreground/20 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-[140] flex items-center justify-center bg-foreground/20 p-3 backdrop-blur-sm sm:p-4"
           onClick={() => {
             if (!uploading) setUploadDialogOpen(false);
           }}
@@ -3839,7 +4356,8 @@ export default function ShuyiApp() {
             role="dialog"
             aria-modal="true"
             aria-label="上传文件"
-            className="w-full max-w-xl rounded-2xl border border-border bg-card p-4 shadow-2xl"
+            data-upload-dialog
+            className="flex max-h-[calc(100dvh-1.5rem)] w-full max-w-xl flex-col overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card p-4 shadow-2xl sm:max-h-[calc(100dvh-2rem)]"
             onClick={(event) => event.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
@@ -3880,7 +4398,7 @@ export default function ShuyiApp() {
                 if (file && !uploading) void uploadFile(file);
               }}
               className={cn(
-                "mt-4 flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed px-6 py-9 text-center transition-colors",
+                "mt-4 flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed px-4 py-6 text-center transition-colors sm:px-6 sm:py-9",
                 dragActive
                   ? "border-primary bg-primary/5"
                   : "border-border/80 bg-muted/25",
@@ -3950,16 +4468,49 @@ export default function ShuyiApp() {
                       : (uploadProgress ?? 0)
                   }
                 />
-                <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-                  {uploadStage === "processing"
-                    ? (uploadProcessLabel ??
-                      "文件已上传，正在后台解析（解压、提取章节、封面、图片）…")
-                    : `已上传 ${formatBytes(
-                        Math.round(
-                          (uploadingSize * (uploadProgress ?? 0)) / 100,
-                        ),
-                      )} / ${formatBytes(uploadingSize)}`}
-                </p>
+                {uploadStage === "processing" ? (
+                  <p
+                    className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground"
+                    data-upload-stage-label
+                  >
+                    {uploadProcessLabel ??
+                      "文件已上传，正在后台解析（解压、提取章节、封面、图片）…"}
+                    {uploadingSize > 0 ? (
+                      <span className="ml-1 font-mono tabular-nums">
+                        · 已上传 {formatBytes(uploadingSize)}
+                      </span>
+                    ) : null}
+                  </p>
+                ) : (
+                  <div
+                    className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] leading-relaxed text-muted-foreground"
+                    data-upload-metrics
+                  >
+                    <span className="font-mono tabular-nums" data-upload-bytes>
+                      已上传 {formatBytes(uploadLoadedBytes)} /{" "}
+                      {formatBytes(uploadTotalBytes)}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    {uploadSpeedText ? (
+                      <span
+                        className="font-mono tabular-nums text-emerald-700"
+                        data-upload-speed
+                      >
+                        {uploadSpeedText}
+                      </span>
+                    ) : (
+                      <span data-upload-speed>正在计算速度…</span>
+                    )}
+                    {uploadEtaText ? (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums" data-upload-eta>
+                          剩余时间：{uploadEtaText}
+                        </span>
+                      </>
+                    ) : null}
+                  </div>
+                )}
               </div>
             ) : null}
             {uploadError ? (
@@ -3980,14 +4531,14 @@ export default function ShuyiApp() {
       {/* MCP dialog */}
       {mcpDialogOpen ? (
         <div
-          className="fixed inset-0 z-[140] flex items-center justify-center bg-foreground/20 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-[140] flex items-center justify-center bg-foreground/20 p-3 backdrop-blur-sm sm:p-4"
           onClick={() => setMcpDialogOpen(false)}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-label="MCP 接口"
-            className="w-full max-w-lg rounded-2xl border border-border bg-card p-4 shadow-2xl"
+            className="w-full max-w-lg overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card p-4 shadow-2xl max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-2rem)]"
             onClick={(event) => event.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
@@ -4059,6 +4610,94 @@ export default function ShuyiApp() {
               <code className="text-foreground">POST /api/upload</code>{" "}
               上传（multipart 字段 <code className="text-foreground">file</code>）。
             </p>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Shortcuts / help popover */}
+      {helpOpen ? (
+        <div
+          className="fixed inset-0 z-[140] flex items-center justify-center bg-foreground/20 p-3 backdrop-blur-sm sm:p-4"
+          onClick={() => setHelpOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="快捷键与帮助"
+            data-help-dialog
+            className="flex max-h-[calc(100dvh-1.5rem)] w-full max-w-md flex-col overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card p-4 shadow-2xl sm:max-h-[calc(100dvh-2rem)]"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="flex items-center gap-2 text-sm font-semibold">
+                  <Keyboard className="size-4 text-emerald-600" />
+                  快捷键与帮助
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  阅读、目录搜索与界面操作的快捷方式。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHelpOpen(false)}
+                aria-label="关闭快捷键帮助"
+                className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <dl className="mt-4 space-y-2 text-xs">
+              {[
+                {
+                  keys: ["Alt", "← / →"],
+                  label: "阅读历史后退 / 前进",
+                },
+                {
+                  keys: ["F"],
+                  label: "进入 / 退出全屏阅读",
+                },
+                {
+                  keys: ["← / →"],
+                  label: "全屏阅读时切换上一章 / 下一章（PDF 翻页）",
+                },
+                {
+                  keys: ["Esc"],
+                  label: "退出全屏、关闭弹窗 / 抽屉，或清空目录搜索",
+                },
+                {
+                  keys: ["?"],
+                  label: "打开 / 关闭本快捷键面板",
+                },
+              ].map((item) => (
+                <div
+                  key={item.label}
+                  className="flex items-start justify-between gap-3 rounded-xl border border-border/70 bg-muted/25 px-3 py-2"
+                >
+                  <dt className="flex shrink-0 flex-wrap items-center gap-1">
+                    {item.keys.map((key) => (
+                      <kbd
+                        key={key}
+                        className="rounded-md border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground shadow-sm"
+                      >
+                        {key}
+                      </kbd>
+                    ))}
+                  </dt>
+                  <dd className="min-w-0 text-right text-[11px] leading-relaxed text-muted-foreground">
+                    {item.label}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+            <div className="mt-3 rounded-xl border border-emerald-200/70 bg-emerald-50/60 px-3 py-2 text-[11px] leading-relaxed text-emerald-900">
+              目录支持中文 / English 关键词搜索（不区分大小写），输入即过滤，按 Esc 清空；移动端可通过顶部「目录」按钮打开章节抽屉。
+            </div>
+            <div className="mt-4 flex justify-end">
+              <HaloButton type="button" onClick={() => setHelpOpen(false)}>
+                知道了
+              </HaloButton>
+            </div>
           </div>
         </div>
       ) : null}
