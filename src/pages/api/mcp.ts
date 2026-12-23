@@ -19,6 +19,7 @@ import {
   listVfs,
   readVfsFile,
   saveBookImage,
+  savePdfPageTranslation,
   saveTranslationChapter,
   translateBook,
   updateBookTitles,
@@ -149,7 +150,7 @@ const TOOLS = [
   {
     name: "get_translation_job",
     description:
-      "Get a book's model-translation job: readiness, image count, pendingImages, ready-to-use translation prompt (including image-placeholder preservation, image-text translation/rebuild rules, and book/chapter title translation rules), progress, pending chapter indexes, current batch, chapter list with sourcePath/sourceTitle/status, and the table-of-contents titles with whether each title / book title has been translated to Chinese.",
+      "Get a book's model-translation job: readiness, image count, pendingImages, ready-to-use translation prompt (including image-placeholder preservation, image-text translation/rebuild rules, and book/chapter title translation rules), progress, pending chapter indexes, current batch, chapter list with sourcePath/sourceTitle/status, and the table-of-contents titles with whether each title / book title has been translated to Chinese. For PDF books it also returns pdf: layout status, pageCount, translatedPdfFile / buildError, and pages with text blocks (blockId like p1-b0, source text, translated status/translation) for use with save_pdf_page_translation.",
     inputSchema: {
       type: "object",
       properties: {
@@ -230,7 +231,7 @@ const TOOLS = [
   {
     name: "save_translation_chapter",
     description:
-      "Save one translated Chinese chapter and mark it done. 'title' is required and must be the Simplified Chinese chapter title used in the book's table of contents (toc.md). Keep image placeholders such as ![caption](../images/img-0001.jpg) from the source chapter intact; any missing image placeholders are appended automatically. When the last pending chapter is saved, the wrapper builds toc.md/README.md, marks the book done, and notifies the book.translated webhook. If more chapters remain, returns nextBatch and may notify book.translate_requested.",
+      "Save one translated Chinese chapter and mark it done. 'title' is required and must be the Simplified Chinese chapter title used in the book's table of contents (toc.md). Keep image placeholders such as ![caption](../images/img-0001.jpg) from the source chapter intact; any missing image placeholders are appended automatically. For PDF books, keep the same number and order of headings/paragraphs as the source chapter: the server maps translated paragraphs back onto the original PDF layout blocks and automatically rebuilds translated.pdf (layout-preserving translated PDF). When the last pending chapter is saved, the wrapper builds toc.md/README.md, rebuilds translated.pdf for PDF books, marks the book done, and notifies the book.translated webhook. If more chapters remain, returns nextBatch and may notify book.translate_requested.",
     inputSchema: {
       type: "object",
       properties: {
@@ -251,6 +252,70 @@ const TOOLS = [
         },
       },
       required: ["bookId", "chapter", "title", "content"],
+    },
+  },
+  {
+    name: "save_pdf_page_translation",
+    description:
+      "Save Chinese translations for specific PDF layout text blocks (blockId such as p1-b0, from get_translation_job.pdf.pages or /library/<bookId>/layout.json) and rebuild translated.pdf while keeping original pages, images, charts and pagination. Use this for precise per-block control; alternatively save_translation_chapter with matching paragraph count/order maps translations automatically. Returns updated block count, translatedPdfFile and pdfBuildError (if building the PDF failed, e.g. missing font, the saved translations are still kept).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
+        },
+        page: {
+          type: "integer",
+          description: "Optional page number (1-based) to validate that all blockIds belong to this page.",
+        },
+        blocks: {
+          description:
+            "Translated blocks: either an array of { blockId, text } or an object map { blockId: text }. Block ids look like p1-b0.",
+          oneOf: [
+            {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  blockId: { type: "string" },
+                  text: { type: "string" },
+                },
+                required: ["blockId", "text"],
+              },
+            },
+            {
+              type: "object",
+              additionalProperties: { type: "string" },
+            },
+          ],
+        },
+        translations: {
+          description: "Alias for blocks: object map { blockId: text } or array of { blockId, text }.",
+          oneOf: [
+            {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  blockId: { type: "string" },
+                  text: { type: "string" },
+                },
+                required: ["blockId", "text"],
+              },
+            },
+            {
+              type: "object",
+              additionalProperties: { type: "string" },
+            },
+          ],
+        },
+        rebuild: {
+          type: "boolean",
+          description: "Rebuild translated.pdf after saving (default true).",
+        },
+      },
+      required: ["bookId"],
     },
   },
   {
@@ -679,6 +744,40 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
       );
     }
 
+    case "save_pdf_page_translation": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const blocks = args.blocks ?? args.translations;
+      if (!blocks) {
+        return textContent(
+          "Error: 'blocks' is required (array of { blockId, text } or object map { blockId: text })",
+          true,
+        );
+      }
+      const result = await savePdfPageTranslation({
+        bookId,
+        page: args.page as number | string | undefined,
+        blocks: blocks as any,
+        rebuild: args.rebuild !== false,
+      });
+      return textContent(
+        JSON.stringify(
+          {
+            ok: true,
+            bookId: result.book.id,
+            updated: result.updated,
+            translatedPdfFile: result.translatedPdfFile,
+            pdfBuildError: result.pdfBuildError,
+            ...(result.warnings?.length ? { warnings: result.warnings } : {}),
+            translatedPdfPath: `/library/${result.book.id}/translated.pdf`,
+            book: result.book,
+          },
+          null,
+          2,
+        ),
+      );
+    }
+
     case "update_translation_titles": {
       const bookId = String(args.bookId ?? "").trim();
       if (!bookId) return textContent("Error: 'bookId' is required", true);
@@ -730,7 +829,7 @@ async function handleRpc(message: any, request: Request): Promise<unknown | null
       capabilities: { tools: { listChanged: false } },
       serverInfo: SERVER_INFO,
       instructions:
-        "Shuyi (书译) MCP server. Use upload_file to store a file, list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters. Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations). For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': read source chapters with read_virtual_file, translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64).",
+        "Shuyi (书译) MCP server. Use upload_file to store a file, list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters. Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations). For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': read source chapters with read_virtual_file, translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. For PDF books, the wrapper persists PDF layout blocks (layout.json) and rebuilds a layout-preserving translated.pdf after chapter saves; keep the same paragraph/heading count and order as the source chapter, or call save_pdf_page_translation with { bookId, page?, blocks: [{ blockId, text }] } (block ids such as p1-b0 from get_translation_job.pdf.pages) to place translations precisely. API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64).",
     });
   }
 

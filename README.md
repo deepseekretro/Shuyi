@@ -6,11 +6,13 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI，由�
 
 - 文件上传（`uploads/`）与 MCP 工具接口，供外部 LLM 主动读取分析
 - EPUB / PDF / MOBI（含 KF8 / AZW3）整本中文翻译（`translations/`）与虚拟目录浏览（`/library`）
+- PDF 版式保留翻译：复制原始 PDF 的每一页（图片、图表、分页、双栏排版保持不动），用采样背景色覆盖原文区域并在原位置绘制中文译文，输出 `translations/<bookId>/translated.pdf`；原始 PDF 保持不变，通过独立接口提供原文 / 译文两个版本
 - 上传 EPUB / PDF / MOBI 后自动启动翻译流程并发送 `book.translate_requested` Webhook，由大模型通过 MCP 读取原文并写回译文
 - 前端「译书」标签页采用类似 Tiny Tiny RSS 的三栏布局：
   - 左栏：书库分类（「上传的书籍」/「翻译过的书籍」）与数量、刷新、复制 `/library` 路径
   - 中栏：当前分类下的书籍列表（封面、标题、作者、翻译状态与进度），点击书籍展开 / 折叠章节目录，点击章节在右栏阅读
   - 右栏：中文阅读区与书籍详情，支持阅读历史后退 / 前进（按钮或 `Alt + ←/→`）、全屏阅读（按钮或 `F`，`Esc` 退出）、上一章 / 下一章（全屏时 `←/→`）、复制虚拟路径与打开原文
+  - PDF 书籍书卡与目录提供「PDF」/「阅读版式译文 PDF」入口，打开内置 PDF 阅读器：原文 / 译文一键切换（有译文时默认显示译文）、上一页 / 下一页与页码跳转、适应宽度 / 放大 / 缩小、全屏（全屏时 `←/→` 翻页）、新窗口打开；Markdown 章节与目录仍可照常阅读
 - 阅读器支持中文字体切换（思源黑体 / 思源宋体 / 霞鹜文楷 / 系统默认）与字号调整（13–24px），偏好保存在浏览器 `localStorage`；阅读区与目录列表始终显示可见滚动条
 - 书籍封面：EPUB / MOBI 自动提取封面图，PDF 渲染首页为封面，结果缓存到 `translations/<bookId>/cover.*`；无封面时返回纯色扁平 SVG 兜底。封面接口：`GET /api/books/[id]/cover`
 - 书籍插图：EPUB / MOBI 中的图片在解析阶段提取到 `translations/<bookId>/images/`，原文与译文用 `![说明](../images/img-0001.jpg)` 占位保留，阅读器通过 `GET /api/books/[id]/images/[name]` 展示（加载失败显示占位卡片）；保存译文时若模型漏掉图片占位会自动补回
@@ -40,6 +42,15 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI，由�
 
 PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppler）；扫描版 PDF 无可提取文本时会标记失败并发送 `book.failed`。MOBI / KF8 解析使用 `@lingo-reader/mobi-parser`，支持 MOBI6 与 KF8/AZW3，自动提取封面、插图与目录标题。
 
+### PDF 版式保留翻译
+
+- 解析阶段：`extractPdf` 记录每页尺寸 / 旋转与文本块（标题 / 段落）的坐标、字号、对齐方式，块 ID 形如 `p1-b0`（第 1 页第 0 块），写入 `translations/<bookId>/layout.json`；`layout.chapters` 记录每个 Markdown 章节块与 PDF 文本块的对应关系（跨章节拆分的块用 `parts` 保存）。没有文字的页面（纯图片 / 空白页）也会保留在版式中。
+- 翻译阶段：`save_translation_chapter` 保存章节后，按段落 / 标题数量与顺序把 Markdown 译文映射回 PDF 块（忽略图片占位与 `> [图片占位]` 行），写入 `translations/<bookId>/pdf-translations.json`，并自动重建 `translations/<bookId>/translated.pdf`。也可用 MCP `save_pdf_page_translation` 或 CLI `save-pdf` 直接按 `blockId` 提交译文（数组 `[{ "blockId": "p1-b0", "text": "中文" }]`、映射 `{ "p1-b0": "中文" }`，或 `{ "page": 1, "rebuild": true, "blocks": ... }`；空字符串表示删除该块译文）。
+- 重建方式：用 `pdf-lib` 复制原始 PDF 页面，用 `pdfjs-dist` 渲染原页采样文字区域背景色并覆盖原文，再用 `pdf-lib` + `@pdf-lib/fontkit` 嵌入 `assets/fonts/NotoSansSC-Regular.otf` / `NotoSansSC-Bold.otf`（先用 HarfBuzz `subset-font` 按实际用到的字符做子集化，避免大体积 CFF 字体子集化损坏字形），按块宽高自动换行、缩放并绘制中文；输出先写临时文件再原子重命名。
+- 状态字段：`book.json` 记录 `pdfLayout`、`pdfPageCount`、`translatedPdfFile`、`translatedPdfUpdatedAt`、`pdfBuildError`。重建失败（如缺少字体、原始 PDF 丢失）不会让章节保存失败，错误写入 `pdfBuildError` 并在阅读器 / 目录中提示，已保存的译文仍保留；全部 PDF 文本块都有译文时书籍标记为 `done`。
+- 接口：`GET /api/books/[id]/pdf`（默认 `?variant=original` 返回原始 PDF，`?variant=translated` 返回版式译文 PDF；`Content-Disposition: inline`、`Cache-Control: no-store`、支持 `HEAD` 与 `Range` 206/416；译文尚未生成时返回 `409` JSON 并附带 `pdfBuildError`）。
+- 已知限制：译文 PDF 通过覆盖原文区域实现，原文字符仍留在页面内容流中（复制 / 搜索可能同时得到原文与译文）；极长译文会自动缩小字号以尽量不溢出，但仍可能超出原块高度；复杂排版（旋转文字、竖排、表格内文字、艺术字）只能按提取到的文本块近似替换；扫描版 / 加密 / 损坏 PDF 无法提取文本，会在上传预处理阶段给出中文错误提示；缺少中文字体时不会生成译文 PDF，但章节译文仍可正常保存与阅读。
+
 接口：
 
 - `GET /api/books`：列出译文书籍与进度
@@ -47,7 +58,8 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
 - `GET /api/books/[id]`：书籍详情与章节目录
 - `DELETE /api/books/[id]`：删除译文
 - `GET /api/vfs?path=/library`：列出虚拟目录（书籍文件夹 → `source/`、`chapters/`、`images/`、`toc.md`、`README.md`、`book.json`）
-- `GET /api/vfs/file?path=/library/<id>/chapters/0001.md`：读取虚拟文件（`?raw=1` 返回原始 Markdown）
+- `GET /api/vfs/file?path=/library/<id>/chapters/0001.md`：读取虚拟文件（`?raw=1` 返回原始 Markdown）；PDF 书籍还可读取 `layout.json`、`pdf-translations.json`、`translated.pdf`
+- `GET /api/books/[id]/pdf?variant=original|translated`：在线查看 / 下载原始或版式译文 PDF（支持 Range）
 
 ## MCP 接口
 
@@ -59,11 +71,12 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
   - `delete_upload`：按 `id` 删除上传文件
   - `list_virtual_files`：列出 `/library` 虚拟目录中的译书、原文与章节
   - `read_virtual_file`：读取虚拟目录中的原文或译文文件（Markdown / JSON）；读取 `/library/<bookId>/images/<name>` 时直接返回 MCP image content 与插图翻译提示词
-  - `get_translation_job`：`bookId`，返回 `ready`、`imageCount`、`imagesTranslated`、`imagesSkipped`、`pendingImages`、`imagePrompt`、可直接使用的翻译提示词 `prompt`（含整书翻译、图片占位保留 `![说明](../images/xxx.jpg)`、插图文字翻译重建、书名、作者名与目录翻译要求）、进度、待译章节、当前批次 `batch`、`batchChapters`、作者翻译状态 `authorZhTranslated`，以及目录标题 `toc` 与 `tocTranslationRequired`
+  - `get_translation_job`：`bookId`，返回 `ready`、`imageCount`、`imagesTranslated`、`imagesSkipped`、`pendingImages`、`imagePrompt`、可直接使用的翻译提示词 `prompt`（含整书翻译、图片占位保留 `![说明](../images/xxx.jpg)`、插图文字翻译重建、书名、作者名与目录翻译要求）、进度、待译章节、当前批次 `batch`、`batchChapters`、作者翻译状态 `authorZhTranslated`，以及目录标题 `toc` 与 `tocTranslationRequired`；PDF 书籍额外返回 `pdf`（`layout`、`pageCount`、`translatedPdfFile`、`buildError` 与按页分组的 `pages`：`blockId`、原文 `text`、是否已译 `translated`、`translation`）
   - `list_book_images`：`bookId`，列出插图文件名、URL、是否已翻译 / 跳过、`pendingImages` 与提示词
   - `get_book_image`：`bookId`、`name`，直接返回图片内容（MCP image content）和提示词，要求多模态模型查看图片、翻译外文文字并重建图片（不使用 OCR）
   - `save_book_image`：`bookId`、`name`，提交重建后的 `image_base64`（PNG/JPEG/WebP/GIF）或完整 `svg`（服务端用 Noto Sans SC 渲染）；`mark_skipped: true` 标记无需翻译的图片；原图备份到 `images/original/`
-  - `save_translation_chapter`：`bookId`、`chapter`（序号或章节 id）、`title`（简体中文章节标题，必填）、`content`（中文 Markdown）；保存译文并推进进度 / 触发下一批；原文中的图片占位若缺失会自动补回译文末尾
+  - `save_translation_chapter`：`bookId`、`chapter`（序号或章节 id）、`title`（简体中文章节标题，必填）、`content`（中文 Markdown）；保存译文并推进进度 / 触发下一批；原文中的图片占位若缺失会自动补回译文末尾；PDF 书籍会同步映射到版式文本块并重建 `translated.pdf`
+  - `save_pdf_page_translation`：`bookId`、`blocks`（或别名 `translations`，数组 `[{ blockId, text }]` 或映射 `{ blockId: text }`）、可选 `page`（校验 blockId 属于该页）、可选 `rebuild`（默认 `true`）；按块保存 PDF 译文并重建 `translated.pdf`，返回 `updated`、`translatedPdfFile`、`pdfBuildError`、`warnings`
   - `update_translation_titles`：`bookId`、可选 `titleZh`（中文书名）、可选 `authorZh`（中文作者名）、可选 `titles`（`[{ chapter, title }]` 中文目录标题）；更新 `book.json` 并重新生成 `toc.md` / `README.md`
 
 辅助脚本 `scripts/shuyi-mcp.mjs` 封装了常用 MCP 调用（供自动化 Agent 使用）：
@@ -72,6 +85,7 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
 node scripts/shuyi-mcp.mjs job <bookId>
 node scripts/shuyi-mcp.mjs read /library/<bookId>/source/0001.md
 node scripts/shuyi-mcp.mjs save <bookId> 1 "第一章 中文标题" /tmp/opencode/chapter-0001.md
+node scripts/shuyi-mcp.mjs save-pdf <bookId> /tmp/opencode/pdf-blocks.json [page]
 node scripts/shuyi-mcp.mjs titles <bookId> /tmp/opencode/titles.json
 node scripts/shuyi-mcp.mjs images <bookId>
 node scripts/shuyi-mcp.mjs image <bookId> img-0001.jpg /tmp/opencode/img-0001.jpg
@@ -97,7 +111,7 @@ MCP 客户端配置示例（Streamable HTTP）：
 翻译流程事件会向 `LIBREGET_NOTIFY_WEBHOOK` 发送 POST JSON，并附带 `x-signature: sha256=<HMAC-SHA256 hex>` 签名头（使用 `LIBREGET_WEBHOOK_SECRET` 对原始请求体签名）：
 
 - `book.translate_requested`：`bookId`、`uploadId`、`title`、`sourceType`、`totalChapters`、`translatedChapters`、`pendingCount`、`batch`、`batchChapters`（`index`、`id`、`title`、`sourcePath`）、`sourceDir`、`tocPath`、`mcpEndpoint`
-- `book.translated`：`bookId`、`uploadId`、`title`、`titleZh`、`author`、`authorZh`、`sourceType`、`chapters`、`charCount`、`libraryPath`、`tocPath`、`mcpEndpoint`、`translationMode`
+- `book.translated`：`bookId`、`uploadId`、`title`、`titleZh`、`author`、`authorZh`、`sourceType`、`chapters`、`charCount`、`libraryPath`、`tocPath`、`mcpEndpoint`、`translationMode`；PDF 书籍附带 `translatedPdfPath`
 - `book.failed`：`bookId`、`uploadId`、`title`、`sourceType`、`error`
 
 当前配置在 `.env` 中（已 gitignore）：
@@ -116,3 +130,5 @@ pnpm install
 pnpm build
 HOST=127.0.0.1 PORT=4321 node --env-file=.env dist/server/entry.mjs
 ```
+
+`pnpm dev` / `pnpm build` 会先执行 `scripts/prepare-pdfjs.mjs`，把 `pdfjs-dist` 的 worker、cmaps 与 standard_fonts 复制到 `public/pdfjs/`（已 gitignore），供浏览器端 PDF 阅读器离线加载。中文字体默认读取 `assets/fonts/NotoSansSC-Regular.otf` 与 `NotoSansSC-Bold.otf`，也可用 `LIBREGET_FONT_DIR` 指定字体目录。

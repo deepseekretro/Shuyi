@@ -12,6 +12,9 @@
  *   node scripts/shuyi-mcp.mjs images <bookId>
  *   node scripts/shuyi-mcp.mjs image <bookId> <name> [outFile]
  *   node scripts/shuyi-mcp.mjs save-image <bookId> <name> <imageFile|svgFile|--skip>
+ *   node scripts/shuyi-mcp.mjs save-pdf <bookId> <jsonFile|jsonString|-> [page]
+ *     JSON payload: [{ "blockId": "p1-b0", "text": "中文译文" }] or { "p1-b0": "中文译文" }
+ *     or { "page"?: 1, "rebuild"?: true, "blocks": [...] | { ... } }
  */
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -72,7 +75,7 @@ async function main() {
   const [command, ...rest] = process.argv.slice(2);
   if (!command) {
     console.error(
-      "Usage: node scripts/shuyi-mcp.mjs <job|read|list|save|tools> [args...]",
+      "Usage: node scripts/shuyi-mcp.mjs <job|read|list|save|save-pdf|titles|images|image|save-image|tools> [args...]",
     );
     process.exit(2);
   }
@@ -115,7 +118,30 @@ async function main() {
         totalDocuments: book.totalDocuments,
         message: book.message,
         currentBatch: book.currentBatch ?? [],
+        pdfLayout: book.pdfLayout ?? false,
+        pdfPageCount: book.pdfPageCount,
+        translatedPdfFile: book.translatedPdfFile,
+        pdfBuildError: book.pdfBuildError,
       },
+      ...(book.sourceType === "pdf"
+        ? {
+            pdf: {
+              layout: data.pdf?.layout ?? false,
+              pageCount: data.pdf?.pageCount,
+              translatedPdfFile: data.pdf?.translatedPdfFile,
+              buildError: data.pdf?.buildError,
+              pages: (data.pdf?.pages ?? []).map((page) => ({
+                page: page.page,
+                blocks: (page.blocks ?? []).map((block) => ({
+                  blockId: block.blockId,
+                  text: block.text,
+                  translated: block.translated,
+                  ...(block.translation ? { translation: block.translation } : {}),
+                })),
+              })),
+            },
+          }
+        : {}),
       ready: data.ready,
       imageCount: data.imageCount ?? 0,
       imagesTranslated: data.imagesTranslated ?? 0,
@@ -203,6 +229,13 @@ async function main() {
             totalDocuments: book.totalDocuments,
             message: book.message,
           },
+          pdf: book.sourceType === "pdf"
+            ? {
+                translatedPdfFile: book.translatedPdfFile,
+                pdfBuildError: book.pdfBuildError,
+                translatedPdfPath: `/library/${book.id}/translated.pdf`,
+              }
+            : undefined,
           nextBatch: data.nextBatch ?? [],
         },
         null,
@@ -277,6 +310,57 @@ async function main() {
       image_base64: data.toString("base64"),
     });
     console.log(text);
+    return;
+  }
+
+  if (command === "save-pdf") {
+    const [bookId, payloadArg, pageArg] = rest;
+    if (!bookId || !payloadArg) {
+      throw new Error(
+        "Usage: save-pdf <bookId> <jsonFile|jsonString|-> [page]  (JSON: [{blockId,text}] or {blockId:text} or { page?, rebuild?, blocks })",
+      );
+    }
+    const raw =
+      payloadArg === "-"
+        ? await readStdin()
+        : payloadArg.trim().startsWith("[") || payloadArg.trim().startsWith("{")
+          ? payloadArg
+          : await fs.readFile(payloadArg, "utf8");
+    const parsed = JSON.parse(raw);
+    const args = { bookId };
+    if (Array.isArray(parsed)) {
+      args.blocks = parsed;
+      if (pageArg !== undefined) args.page = Number(pageArg);
+    } else if (parsed && typeof parsed === "object" && ("blocks" in parsed || "translations" in parsed)) {
+      args.blocks = parsed.blocks ?? parsed.translations;
+      if (parsed.page !== undefined) args.page = parsed.page;
+      else if (pageArg !== undefined) args.page = Number(pageArg);
+      if (parsed.rebuild !== undefined) args.rebuild = parsed.rebuild;
+    } else {
+      args.blocks = parsed;
+      if (pageArg !== undefined) args.page = Number(pageArg);
+    }
+    const text = await callTool("save_pdf_page_translation", args);
+    const data = parseJsonText(text);
+    if (!data) {
+      console.log(text);
+      return;
+    }
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          bookId: data.bookId,
+          updated: data.updated,
+          translatedPdfFile: data.translatedPdfFile,
+          pdfBuildError: data.pdfBuildError,
+          translatedPdfPath: data.translatedPdfPath,
+          warnings: data.warnings,
+        },
+        null,
+        2,
+      ),
+    );
     return;
   }
 

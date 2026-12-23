@@ -128,6 +128,7 @@ export const POST: APIRoute = async ({ request }) => {
             "read_virtual_file",
             "get_translation_job",
             "save_translation_chapter",
+            "save_pdf_page_translation",
             "update_translation_titles",
           ],
         },
