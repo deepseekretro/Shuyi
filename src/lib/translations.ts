@@ -134,6 +134,10 @@ export interface BookRecord {
   currentBatch?: number[];
   translatedImages?: string[];
   skippedImages?: string[];
+  /** Derived on read (listBooks / getBook): image files extracted under images/. */
+  imageCount?: number;
+  imagesTranslated?: number;
+  imagesSkipped?: number;
   pdfLayout?: boolean;
   pdfPageCount?: number;
   translatedPdfFile?: string;
@@ -301,13 +305,14 @@ export async function listBooks(): Promise<BookRecord[]> {
       await fs.rm(bookDir(book.id), { recursive: true, force: true }).catch(() => undefined);
       continue;
     }
-    books.push(book);
+    books.push(await withImageCounts(book));
   }
   return books.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 export async function getBook(id: string): Promise<BookRecord | null> {
-  return readBookRecord(id);
+  const book = await readBookRecord(id);
+  return book ? withImageCounts(book) : null;
 }
 
 export async function deleteBook(id: string): Promise<BookRecord | null> {
@@ -3420,6 +3425,44 @@ async function collectBookImages(book: BookRecord): Promise<BookImageInfo[]> {
     });
   }
   return images.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Lightweight image progress counts for book lists / detail views. Counts the
+ * real files under images/ (ignoring subdirectories such as images/original/)
+ * so deleted or stale entries in translatedImages/skippedImages do not skew
+ * the totals.
+ */
+async function withImageCounts(book: BookRecord): Promise<BookRecord> {
+  const imagesDir = path.join(bookDir(book.id), "images");
+  let names: string[] = [];
+  try {
+    const entries = await fs.readdir(imagesDir, { withFileTypes: true });
+    names = entries
+      .filter(
+        (entry) =>
+          entry.isFile() &&
+          Boolean(IMAGE_MIME_BY_EXT[path.extname(entry.name).toLowerCase()]),
+      )
+      .map((entry) => entry.name);
+  } catch {
+    names = [];
+  }
+  const existing = new Set(names);
+  const translated = new Set(
+    (book.translatedImages ?? []).filter((name) => existing.has(name)),
+  );
+  const skipped = new Set(
+    (book.skippedImages ?? []).filter(
+      (name) => existing.has(name) && !translated.has(name),
+    ),
+  );
+  return {
+    ...book,
+    imageCount: names.length,
+    imagesTranslated: translated.size,
+    imagesSkipped: skipped.size,
+  };
 }
 
 export function imageTranslationPrompt(book: BookRecord, name: string): string {
