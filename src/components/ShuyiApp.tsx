@@ -261,9 +261,15 @@ function fileIcon(name: string): ReactNode {
   }
   return <Film className="size-5" />;
 }
+interface MarkdownLinkOptions {
+  baseDir?: string;
+  progressTargetPath?: string;
+  progressLinkRef?: (el: HTMLButtonElement | null) => void;
+}
 function renderInlineMarkdown(
   text: string,
   onNavigate?: (target: string) => void,
+  options?: MarkdownLinkOptions,
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   const pattern = /\[([^\]]+)\]\(([^)]+)\)/g;
@@ -275,15 +281,33 @@ function renderInlineMarkdown(
     }
     const label = match[1];
     const target = match[2];
+    const resolvedTarget =
+      options?.baseDir && !target.startsWith("/")
+        ? pathResolveVirtual(options.baseDir, target)
+        : target;
+    const isProgressLink =
+      Boolean(options?.progressTargetPath) &&
+      resolvedTarget === options?.progressTargetPath;
     if (onNavigate && !/^https?:\/\//i.test(target)) {
       nodes.push(
         <button
           key={`${match.index}-${target}`}
+          ref={isProgressLink ? options?.progressLinkRef : undefined}
+          data-reading-progress-link={isProgressLink ? "true" : undefined}
           type="button"
           onClick={() => onNavigate(target)}
-          className="cursor-pointer text-left font-medium text-primary underline decoration-primary/30 underline-offset-4 transition-colors hover:decoration-primary"
+          className={cn(
+            "cursor-pointer text-left font-medium underline decoration-primary/30 underline-offset-4 transition-colors hover:decoration-primary",
+            isProgressLink &&
+              "rounded-md bg-emerald-100/80 px-1.5 py-0.5 text-emerald-900 decoration-emerald-500 ring-1 ring-emerald-300",
+          )}
         >
           {label}
+          {isProgressLink ? (
+            <span className="ml-1.5 rounded-full bg-emerald-600 px-1.5 py-0.5 align-middle text-[10px] font-medium text-white no-underline">
+              上次读到
+            </span>
+          ) : null}
         </button>,
       );
     } else {
@@ -333,10 +357,12 @@ function MarkdownView({
   content,
   bookId,
   onNavigate,
+  linkOptions,
 }: {
   content: string;
   bookId?: string;
   onNavigate?: (target: string) => void;
+  linkOptions?: MarkdownLinkOptions;
 }) {
   const lines = content.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
@@ -359,19 +385,19 @@ function MarkdownView({
     } else if (line.startsWith("### ")) {
       blocks.push(
         <h3 key={key} className="pt-2 text-base font-semibold tracking-tight text-foreground">
-          {renderInlineMarkdown(line.slice(4), onNavigate)}
+          {renderInlineMarkdown(line.slice(4), onNavigate, linkOptions)}
         </h3>,
       );
     } else if (line.startsWith("## ")) {
       blocks.push(
         <h2 key={key} className="pt-3 text-lg font-semibold tracking-tight text-foreground">
-          {renderInlineMarkdown(line.slice(3), onNavigate)}
+          {renderInlineMarkdown(line.slice(3), onNavigate, linkOptions)}
         </h2>,
       );
     } else if (line.startsWith("# ")) {
       blocks.push(
         <h1 key={key} className="text-2xl font-semibold tracking-tight text-balance text-foreground">
-          {renderInlineMarkdown(line.slice(2), onNavigate)}
+          {renderInlineMarkdown(line.slice(2), onNavigate, linkOptions)}
         </h1>,
       );
     } else if (line.startsWith("> ")) {
@@ -380,20 +406,20 @@ function MarkdownView({
           key={key}
           className="rounded-r-xl border-l-2 border-emerald-300 bg-emerald-50/60 px-4 py-2 text-sm text-muted-foreground"
         >
-          {renderInlineMarkdown(line.slice(2), onNavigate)}
+          {renderInlineMarkdown(line.slice(2), onNavigate, linkOptions)}
         </blockquote>,
       );
     } else if (line.startsWith("- ")) {
       blocks.push(
         <p key={key} className="flex gap-2 text-sm leading-7 text-foreground/90">
           <span className="mt-2.5 size-1.5 shrink-0 rounded-full bg-emerald-400" />
-          <span>{renderInlineMarkdown(line.slice(2), onNavigate)}</span>
+          <span>{renderInlineMarkdown(line.slice(2), onNavigate, linkOptions)}</span>
         </p>,
       );
     } else {
       blocks.push(
         <p key={key} className="text-[15px] leading-8 text-foreground/90">
-          {renderInlineMarkdown(line, onNavigate)}
+          {renderInlineMarkdown(line, onNavigate, linkOptions)}
         </p>,
       );
     }
@@ -482,6 +508,8 @@ export default function ShuyiApp() {
   const [progressPrefsLoaded, setProgressPrefsLoaded] = useState(false);
   const readerCardRef = useRef<HTMLDivElement>(null);
   const readerScrollRef = useRef<HTMLDivElement>(null);
+  const progressLinkRef = useRef<HTMLButtonElement | null>(null);
+  const [tocJumpTick, setTocJumpTick] = useState(0);
   const [readingProgress, setReadingProgress] = useState<
     Record<string, ReadingProgress>
   >({});
@@ -874,6 +902,7 @@ export default function ShuyiApp() {
   const loadBookToc = useCallback(
     async (bookId: string) => {
       setReaderOpen(true);
+      setTocJumpTick((tick) => tick + 1);
       const dir = `/library/${bookId}`;
       const toc = `${dir}/toc.md`;
       resetReaderHistory([
@@ -1085,6 +1114,7 @@ export default function ShuyiApp() {
       );
       setExpandedBookId(bookId);
       setReaderOpen(true);
+      setTocJumpTick((tick) => tick + 1);
       const book = bookById.get(bookId);
       if (book?.status === "done") {
         const saved = readingProgressRef.current[bookId];
@@ -1172,6 +1202,7 @@ export default function ShuyiApp() {
       setSelectedBookId(book.id);
       setSelectedUploadId(null);
       setReaderOpen(true);
+      setTocJumpTick((tick) => tick + 1);
       void visitReaderTarget({
         kind: "file",
         path: `/library/${book.id}/toc.md`,
@@ -1299,6 +1330,68 @@ export default function ShuyiApp() {
       window.cancelAnimationFrame(raf2);
     };
   }, [activeFile?.path]);
+
+  const activeTocProgressTarget =
+    activeFile && activeFile.name === "toc.md" && !activeFile.chapterId
+      ? (() => {
+          const saved = readingProgress[activeFile.bookId];
+          return saved?.kind === "chapter"
+            ? `/library/${activeFile.bookId}/chapters/${saved.chapterId}.md`
+            : undefined;
+        })()
+      : undefined;
+
+  useEffect(() => {
+    if (!activeTocProgressTarget) return;
+    const el = readerScrollRef.current;
+    if (!el) return;
+    let raf2 = 0;
+    const scrollToProgressLink = () => {
+      const link = progressLinkRef.current;
+      if (!link || !el.contains(link)) return;
+      const elRect = el.getBoundingClientRect();
+      const linkRect = link.getBoundingClientRect();
+      const targetTop =
+        el.scrollTop +
+        (linkRect.top - elRect.top) -
+        el.clientHeight / 2 +
+        linkRect.height / 2;
+      el.scrollTop = Math.max(0, Math.round(targetTop));
+    };
+    scrollToProgressLink();
+    const raf1 = window.requestAnimationFrame(() => {
+      scrollToProgressLink();
+      raf2 = window.requestAnimationFrame(scrollToProgressLink);
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
+  }, [activeFile?.path, activeTocProgressTarget, tocJumpTick]);
+
+  const lastSidebarTocScrollKeyRef = useRef("");
+  useEffect(() => {
+    if (!expandedBookId) return;
+    const saved = readingProgress[expandedBookId];
+    if (saved?.kind !== "chapter" || !saved.chapterId) return;
+    const key = `${expandedBookId}:${saved.chapterId}:${tocJumpTick}`;
+    if (lastSidebarTocScrollKeyRef.current === key) return;
+    const container = document.querySelector<HTMLElement>(
+      `[data-book-toc="${expandedBookId}"]`,
+    );
+    const item = container?.querySelector<HTMLElement>('[data-last-read="true"]');
+    const scroller = item?.closest<HTMLElement>(".vfs-scroll");
+    if (!item || !scroller) return;
+    lastSidebarTocScrollKeyRef.current = key;
+    const scrollerRect = scroller.getBoundingClientRect();
+    const itemRect = item.getBoundingClientRect();
+    const targetTop =
+      scroller.scrollTop +
+      (itemRect.top - scrollerRect.top) -
+      scroller.clientHeight / 2 +
+      itemRect.height / 2;
+    scroller.scrollTop = Math.max(0, Math.round(targetTop));
+  }, [expandedBookId, readingProgress, tocJumpTick]);
 
   const activeReaderBookId = activeFile?.bookId ?? activePdf?.bookId ?? null;
   const activeBook = activeReaderBookId
@@ -1536,6 +1629,7 @@ export default function ShuyiApp() {
 
   const renderBookToc = (book: BookRecord, fill = false) => (
     <div
+      data-book-toc={book.id}
       className={cn(
         fill ? "flex h-full min-h-0 flex-col gap-0.5" : "space-y-0.5",
       )}
@@ -1613,12 +1707,15 @@ export default function ShuyiApp() {
             <button
               key={chapter.id}
               type="button"
+              data-last-read={lastRead ? "true" : undefined}
               onClick={() => openChapter(book, chapter)}
               className={cn(
                 "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] transition-colors hover:bg-muted",
                 active
                   ? "bg-emerald-100/70 font-medium text-emerald-900"
-                  : "text-foreground/85",
+                  : lastRead
+                    ? "bg-emerald-50/70 text-emerald-900"
+                    : "text-foreground/85",
               )}
             >
               <span className="w-6 shrink-0 text-right font-mono text-[10px] text-muted-foreground">
@@ -1626,10 +1723,9 @@ export default function ShuyiApp() {
               </span>
               <span className="min-w-0 flex-1 truncate">{chapter.title}</span>
               {lastRead && !active ? (
-                <span
-                  className="size-1.5 shrink-0 rounded-full bg-emerald-500"
-                  title="上次读到"
-                />
+                <span className="shrink-0 rounded-full bg-emerald-100 px-1.5 py-0.5 text-[9px] font-medium text-emerald-700">
+                  上次读到
+                </span>
               ) : null}
               {chapter.status && chapter.status !== "done" ? (
                 <span
@@ -2804,6 +2900,13 @@ export default function ShuyiApp() {
                     content={activeFile.content}
                     bookId={activeFile.bookId}
                     onNavigate={navigateFromMarkdown}
+                    linkOptions={{
+                      baseDir: activeFile.path.split("/").slice(0, -1).join("/"),
+                      progressTargetPath: activeTocProgressTarget,
+                      progressLinkRef: (el) => {
+                        progressLinkRef.current = el;
+                      },
+                    }}
                   />
                 </article>
               )}
