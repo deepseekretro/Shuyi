@@ -77,21 +77,57 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
   - `save_book_image`：`bookId`、`name`，提交重建后的 `image_base64`（PNG/JPEG/WebP/GIF）或完整 `svg`（服务端用 Noto Sans SC 渲染）；`mark_skipped: true` 标记无需翻译的图片；原图备份到 `images/original/`
   - `save_translation_chapter`：`bookId`、`chapter`（序号或章节 id）、`title`（简体中文章节标题，必填）、`content`（中文 Markdown）；保存译文并推进进度 / 触发下一批；原文中的图片占位若缺失会自动补回译文末尾；PDF 书籍会同步映射到版式文本块并重建 `translated.pdf`
   - `save_pdf_page_translation`：`bookId`、`blocks`（或别名 `translations`，数组 `[{ blockId, text }]` 或映射 `{ blockId: text }`）、可选 `page`（校验 blockId 属于该页）、可选 `rebuild`（默认 `true`）；按块保存 PDF 译文并重建 `translated.pdf`，返回 `updated`、`translatedPdfFile`、`pdfBuildError`、`warnings`
+  - `rebuild_translated_pdf`：`bookId`，从已保存的 `pdf-translations.json` 重新生成版式译文 `translated.pdf`（配合 `LIBREGET_DEFER_PDF_REBUILD=true` 批量保存后统一重建）
   - `update_translation_titles`：`bookId`、可选 `titleZh`（中文书名）、可选 `authorZh`（中文作者名）、可选 `titles`（`[{ chapter, title }]` 中文目录标题）；更新 `book.json` 并重新生成 `toc.md` / `README.md`
 
 辅助脚本 `scripts/shuyi-mcp.mjs` 封装了常用 MCP 调用（供自动化 Agent 使用）：
 
 ```sh
+node scripts/shuyi-mcp.mjs upload /path/to/book.pdf
 node scripts/shuyi-mcp.mjs job <bookId>
 node scripts/shuyi-mcp.mjs read /library/<bookId>/source/0001.md
 node scripts/shuyi-mcp.mjs save <bookId> 1 "第一章 中文标题" /tmp/opencode/chapter-0001.md
 node scripts/shuyi-mcp.mjs save-pdf <bookId> /tmp/opencode/pdf-blocks.json [page]
+node scripts/shuyi-mcp.mjs rebuild <bookId>
 node scripts/shuyi-mcp.mjs titles <bookId> /tmp/opencode/titles.json
 node scripts/shuyi-mcp.mjs images <bookId>
 node scripts/shuyi-mcp.mjs image <bookId> img-0001.jpg /tmp/opencode/img-0001.jpg
 node scripts/shuyi-mcp.mjs save-image <bookId> img-0001.jpg /tmp/opencode/rebuilt.png
 node scripts/shuyi-mcp.mjs save-image <bookId> img-0002.jpg --skip
 ```
+
+### 翻译编排脚本与标准 Runbook
+
+`scripts/translate-book.mjs` 把 MCP 翻译流程中机械的部分自动化（模型只需产出中文译文）：
+
+```sh
+# 1. 查看任务进度 / 生成待译计划（自动按约 6 万字分段，并统计每章块数与图片数）
+node scripts/translate-book.mjs job <bookId>
+node scripts/translate-book.mjs plan <bookId> --parts 6 --prompt > /tmp/opencode/plan.json
+
+# 2. 保存单章（带指数退避重试）
+node scripts/translate-book.mjs save <bookId> 1 "第一章 中文标题" /tmp/opencode/chapter-0001.md --retries 3
+
+# 3. 批量保存一个目录下的 NNNN.md（跳过已完成章节、并发、重试；PDF 默认校验块数）
+node scripts/translate-book.mjs batch-save <bookId> /tmp/opencode/translated --titles /tmp/opencode/titles.json --concurrency 2
+
+# 4. 延迟重建模式下统一生成 translated.pdf
+node scripts/translate-book.mjs rebuild <bookId>
+
+# 5. 最终验收（退出码非 0 表示未通过）
+node scripts/translate-book.mjs verify <bookId>
+
+# 6. 查看待处理插图
+node scripts/translate-book.mjs images <bookId>
+```
+
+标准流程：
+
+1. `upload`（或 `upload_file`）上传 EPUB/PDF/MOBI，服务同步完成预处理并返回 `bookId`。
+2. `plan` 获取 `pendingChapters`、分段建议、每章块数与图片数；把 `prompt` 与分段结果交给模型/子 Agent 翻译，译文按 `NNNN.md` 写入临时目录。
+3. `batch-save` 批量写回（自动跳过已完成章节、失败重试、PDF 块数不一致时拒绝保存，可用 `--allow-block-mismatch` 覆盖）；长章可拆段后由主 Agent 拼接再保存。
+4. `titles` 写入 `titleZh`、`authorZh` 与全部中文目录标题；`images` / `image` / `save-image` 处理插图（多模态模型直接看图重建，不使用 OCR）。
+5. `verify` 检查 `status=done`、`pendingChapters`、`tocTranslationRequired`、`pendingImages`、中文标题、PDF 块数、图片占位、`translated.pdf` 与 `README.md`/`toc.md`，输出问题清单与警告；全部通过即完成。
 
 MCP 客户端配置示例（Streamable HTTP）：
 

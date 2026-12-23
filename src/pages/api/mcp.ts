@@ -18,6 +18,7 @@ import {
   listBookImages,
   listVfs,
   readVfsFile,
+  rebuildBookTranslatedPdf,
   saveBookImage,
   savePdfPageTranslation,
   saveTranslationChapter,
@@ -313,6 +314,21 @@ const TOOLS = [
         rebuild: {
           type: "boolean",
           description: "Rebuild translated.pdf after saving (default true).",
+        },
+      },
+      required: ["bookId"],
+    },
+  },
+  {
+    name: "rebuild_translated_pdf",
+    description:
+      "Rebuild a PDF book's layout-preserving translated.pdf from the saved PDF block translations (pdf-translations.json). Useful after batch-saving chapters with LIBREGET_DEFER_PDF_REBUILD=true or after saving blocks with rebuild:false. Returns translatedPdfFile, pdfBuildError and warnings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
         },
       },
       required: ["bookId"],
@@ -766,6 +782,27 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
             ok: true,
             bookId: result.book.id,
             updated: result.updated,
+            translatedPdfFile: result.translatedPdfFile,
+            pdfBuildError: result.pdfBuildError,
+            ...(result.warnings?.length ? { warnings: result.warnings } : {}),
+            translatedPdfPath: `/library/${result.book.id}/translated.pdf`,
+            book: result.book,
+          },
+          null,
+          2,
+        ),
+      );
+    }
+
+    case "rebuild_translated_pdf": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const result = await rebuildBookTranslatedPdf(bookId);
+      return textContent(
+        JSON.stringify(
+          {
+            ok: !result.pdfBuildError,
+            bookId: result.book.id,
             translatedPdfFile: result.translatedPdfFile,
             pdfBuildError: result.pdfBuildError,
             ...(result.warnings?.length ? { warnings: result.warnings } : {}),

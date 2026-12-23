@@ -2367,6 +2367,36 @@ export async function savePdfPageTranslation(
   });
 }
 
+export async function rebuildBookTranslatedPdf(bookIdInput: string): Promise<{
+  book: BookRecord;
+  translatedPdfFile?: string;
+  pdfBuildError?: string;
+  warnings?: string[];
+}> {
+  const bookId = validateBookId(String(bookIdInput || "").trim());
+  return withBookLock(bookId, async () => {
+    if (cancelledBookIds.has(bookId)) throw new Error("Book was deleted");
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+    if (book.sourceType !== "pdf") {
+      throw new Error("Book is not a PDF book");
+    }
+    const store = await readPdfTranslationStore(bookId);
+    if (Object.keys(store.blocks).length === 0) {
+      throw new Error("尚无已保存的 PDF 译文");
+    }
+    const result = await rebuildTranslatedPdf(book, store);
+    book.updatedAt = new Date().toISOString();
+    await writeJson(path.join(bookDir(bookId), "book.json"), book);
+    return {
+      book,
+      translatedPdfFile: book.translatedPdfFile,
+      pdfBuildError: book.pdfBuildError,
+      ...(result.warnings && result.warnings.length > 0 ? { warnings: result.warnings } : {}),
+    };
+  });
+}
+
 export interface UpdateBookTitlesInput {
   bookId: string;
   titleZh?: string;

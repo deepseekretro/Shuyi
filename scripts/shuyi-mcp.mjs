@@ -4,6 +4,7 @@
  * Used by automation agents to read source chapters and save Chinese translations via MCP.
  *
  * Usage:
+ *   node scripts/shuyi-mcp.mjs upload <file>
  *   node scripts/shuyi-mcp.mjs job <bookId>
  *   node scripts/shuyi-mcp.mjs read <virtualPath> [maxChars]
  *   node scripts/shuyi-mcp.mjs list [virtualPath]
@@ -15,6 +16,7 @@
  *   node scripts/shuyi-mcp.mjs save-pdf <bookId> <jsonFile|jsonString|-> [page]
  *     JSON payload: [{ "blockId": "p1-b0", "text": "中文译文" }] or { "p1-b0": "中文译文" }
  *     or { "page"?: 1, "rebuild"?: true, "blocks": [...] | { ... } }
+ *   node scripts/shuyi-mcp.mjs rebuild <bookId>
  */
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -22,7 +24,7 @@ import path from "node:path";
 const BASE_URL = (process.env.LIBREGET_API_BASE || "http://127.0.0.1:4321").replace(/\/+$/, "");
 const MCP_URL = `${BASE_URL}/api/mcp`;
 
-async function callToolRaw(name, args) {
+async function callToolRaw(name, args, timeoutMs = 120000) {
   const response = await fetch(MCP_URL, {
     method: "POST",
     headers: {
@@ -35,7 +37,7 @@ async function callToolRaw(name, args) {
       method: "tools/call",
       params: { name, arguments: args },
     }),
-    signal: AbortSignal.timeout(120000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) {
     throw new Error(`MCP HTTP ${response.status}: ${await response.text()}`);
@@ -53,8 +55,8 @@ async function callToolRaw(name, args) {
   return { result, text };
 }
 
-async function callTool(name, args) {
-  return (await callToolRaw(name, args)).text;
+async function callTool(name, args, timeoutMs) {
+  return (await callToolRaw(name, args, timeoutMs)).text;
 }
 
 function parseJsonText(text) {
@@ -75,9 +77,42 @@ async function main() {
   const [command, ...rest] = process.argv.slice(2);
   if (!command) {
     console.error(
-      "Usage: node scripts/shuyi-mcp.mjs <job|read|list|save|save-pdf|titles|images|image|save-image|tools> [args...]",
+      "Usage: node scripts/shuyi-mcp.mjs <upload|job|read|list|save|save-pdf|rebuild|titles|images|image|save-image|tools> [args...]",
     );
     process.exit(2);
+  }
+
+  if (command === "upload") {
+    const file = rest[0];
+    if (!file) throw new Error("Usage: upload <file>");
+    const data = await fs.readFile(file);
+    const text = await callTool(
+      "upload_file",
+      {
+        filename: path.basename(file),
+        content_base64: data.toString("base64"),
+      },
+      300000,
+    );
+    const parsed = parseJsonText(text);
+    if (!parsed) {
+      console.log(text);
+      return;
+    }
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          uploadId: parsed.file?.id,
+          file: parsed.file,
+          translation: parsed.translation,
+          mcpEndpoint: parsed.mcp_endpoint,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
   }
 
   if (command === "tools") {
@@ -361,6 +396,14 @@ async function main() {
         2,
       ),
     );
+    return;
+  }
+
+  if (command === "rebuild") {
+    const bookId = rest[0];
+    if (!bookId) throw new Error("Usage: rebuild <bookId>");
+    const text = await callTool("rebuild_translated_pdf", { bookId });
+    console.log(text);
     return;
   }
 
