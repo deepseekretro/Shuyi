@@ -206,6 +206,40 @@ async function api<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+function uploadWithProgress<T>(
+  url: string,
+  form: FormData,
+  onProgress: (loaded: number, total: number) => void,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress(event.loaded, event.total);
+    };
+    xhr.upload.onload = () => onProgress(1, 1);
+    xhr.onload = () => {
+      let data: (T & { ok?: boolean; error?: string }) | null = null;
+      try {
+        data = JSON.parse(xhr.responseText) as T & {
+          ok?: boolean;
+          error?: string;
+        };
+      } catch {
+        data = null;
+      }
+      if (xhr.status < 200 || xhr.status >= 300 || !data || data.ok === false) {
+        reject(new Error(data?.error ?? `请求失败（HTTP ${xhr.status}）`));
+        return;
+      }
+      resolve(data as T);
+    };
+    xhr.onerror = () => reject(new Error("网络错误，上传失败"));
+    xhr.onabort = () => reject(new Error("上传已取消"));
+    xhr.send(form);
+  });
+}
+
 function formatBytes(n?: number | null): string {
   if (n == null || !Number.isFinite(n) || n <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -464,6 +498,10 @@ export default function ShuyiApp() {
   const [uploads, setUploads] = useState<UploadRecord[]>([]);
   const [uploadsLoading, setUploadsLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [uploadStage, setUploadStage] = useState<"idle" | "uploading" | "processing">("idle");
+  const [uploadingName, setUploadingName] = useState<string | null>(null);
+  const [uploadingSize, setUploadingSize] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
@@ -970,13 +1008,23 @@ export default function ShuyiApp() {
   const uploadFile = useCallback(async (file: File) => {
     setUploading(true);
     setUploadError(null);
+    setUploadingName(file.name);
+    setUploadingSize(file.size);
+    setUploadProgress(0);
+    setUploadStage("uploading");
     try {
       const form = new FormData();
       form.append("file", file);
-      const data = await api<{ file: UploadRecord }>("/api/upload", {
-        method: "POST",
-        body: form,
-      });
+      const data = await uploadWithProgress<{ file: UploadRecord }>(
+        "/api/upload",
+        form,
+        (loaded, total) => {
+          const pct =
+            total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+          setUploadProgress(pct);
+          if (pct >= 100) setUploadStage("processing");
+        },
+      );
       setUploads((prev) => [
         data.file,
         ...prev.filter((item) => item.id !== data.file.id),
@@ -1012,6 +1060,10 @@ export default function ShuyiApp() {
       });
     } finally {
       setUploading(false);
+      setUploadProgress(null);
+      setUploadStage("idle");
+      setUploadingName(null);
+      setUploadingSize(0);
     }
   }, [refreshBooks]);
 
@@ -1473,12 +1525,12 @@ export default function ShuyiApp() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
-      setUploadDialogOpen(false);
+      if (!uploading) setUploadDialogOpen(false);
       setMcpDialogOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [uploadDialogOpen, mcpDialogOpen]);
+  }, [uploadDialogOpen, mcpDialogOpen, uploading]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -3197,7 +3249,9 @@ export default function ShuyiApp() {
       {uploadDialogOpen ? (
         <div
           className="fixed inset-0 z-[140] flex items-center justify-center bg-foreground/20 p-4 backdrop-blur-sm"
-          onClick={() => setUploadDialogOpen(false)}
+          onClick={() => {
+            if (!uploading) setUploadDialogOpen(false);
+          }}
         >
           <div
             role="dialog"
@@ -3218,9 +3272,12 @@ export default function ShuyiApp() {
               </div>
               <button
                 type="button"
-                onClick={() => setUploadDialogOpen(false)}
+                onClick={() => {
+                  if (!uploading) setUploadDialogOpen(false);
+                }}
+                aria-disabled={uploading || undefined}
                 aria-label="关闭上传窗口"
-                className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+                className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground aria-disabled:cursor-not-allowed aria-disabled:bg-muted/40"
               >
                 <X className="size-4" />
               </button>
@@ -3238,7 +3295,7 @@ export default function ShuyiApp() {
                 e.preventDefault();
                 setDragActive(false);
                 const file = e.dataTransfer.files?.[0];
-                if (file) void uploadFile(file);
+                if (file && !uploading) void uploadFile(file);
               }}
               className={cn(
                 "mt-4 flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed px-6 py-9 text-center transition-colors",
@@ -3253,7 +3310,7 @@ export default function ShuyiApp() {
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
-                  if (file) void uploadFile(file);
+                  if (file && !uploading) void uploadFile(file);
                   e.currentTarget.value = "";
                 }}
               />
@@ -3266,7 +3323,11 @@ export default function ShuyiApp() {
               </div>
               <div className="space-y-1">
                 <p className="text-sm font-medium">
-                  {uploading ? "正在上传…" : "拖拽文件到这里，或点击选择文件"}
+                  {uploading
+                    ? uploadStage === "processing"
+                      ? "正在解析文件…"
+                      : `正在上传… ${uploadProgress ?? 0}%`
+                    : "拖拽文件到这里，或点击选择文件"}
                 </p>
                 <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
                   支持文本、Markdown、JSON、CSV、EPUB、PDF、MOBI、AZW3、DOCX、图片等格式，单文件上限 50 MB
@@ -3275,13 +3336,45 @@ export default function ShuyiApp() {
               <HaloButton
                 type="button"
                 isLoading={uploading}
-                loadingText="上传中…"
+                loadingText={
+                  uploadStage === "processing" ? "解析中…" : "上传中…"
+                }
+                staggerLabel={false}
                 onClick={() => uploadInputRef.current?.click()}
               >
                 <Upload className="size-4" />
                 选择文件
               </HaloButton>
             </div>
+            {uploading ? (
+              <div className="mt-3 rounded-xl border border-border/80 bg-muted/25 px-3 py-2.5">
+                <div className="flex items-center justify-between gap-3 text-xs">
+                  <span className="min-w-0 truncate font-medium">
+                    {uploadingName ?? "正在上传…"}
+                  </span>
+                  <span className="shrink-0 tabular-nums text-muted-foreground">
+                    {uploadStage === "processing"
+                      ? "解析中…"
+                      : `${uploadProgress ?? 0}%`}
+                  </span>
+                </div>
+                <HaloProgress
+                  className="mt-2"
+                  value={
+                    uploadStage === "processing" ? null : (uploadProgress ?? 0)
+                  }
+                />
+                <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
+                  {uploadStage === "processing"
+                    ? "文件已上传，正在解析与预处理（EPUB / PDF / MOBI 可能需要几秒）…"
+                    : `已上传 ${formatBytes(
+                        Math.round(
+                          (uploadingSize * (uploadProgress ?? 0)) / 100,
+                        ),
+                      )} / ${formatBytes(uploadingSize)}`}
+                </p>
+              </div>
+            ) : null}
             {uploadError ? (
               <div className="mt-3 flex items-start gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive">
                 <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
