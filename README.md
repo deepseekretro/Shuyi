@@ -14,6 +14,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI，由�
   - 右栏：中文阅读区与书籍详情，支持阅读历史后退 / 前进（按钮或 `Alt + ←/→`）、全屏阅读（按钮或 `F`，`Esc` 退出）、上一章 / 下一章（全屏时 `←/→`）、复制虚拟路径与打开原文
   - PDF 书籍书卡与目录提供「PDF」/「阅读版式译文 PDF」入口，打开内置 PDF 阅读器：原文 / 译文一键切换（有译文时默认显示译文）、上一页 / 下一页与页码跳转、适应宽度 / 放大 / 缩小、全屏（全屏时 `←/→` 翻页）、新窗口打开；Markdown 章节与目录仍可照常阅读
 - 阅读器支持中文字体切换（思源黑体 / 思源宋体 / 霞鹜文楷 / 系统默认）与字号调整（13–24px），偏好保存在浏览器 `localStorage`；阅读区与目录列表始终显示可见滚动条
+- 每本书的阅读进度记录：按书保存当前章节 / 章节内滚动位置（Markdown 章节）或当前页码 / 原文译文版本（PDF）与整书百分比，写入 `translations/<bookId>/reading-progress.json`；书卡、左栏阅读信息、目录与详情页显示进度，点击「阅读」/「继续阅读」自动回到上次位置，目录中标记上次读到的章节
 - 书籍封面：EPUB / MOBI 自动提取封面图，PDF 渲染首页为封面，结果缓存到 `translations/<bookId>/cover.*`；无封面时返回纯色扁平 SVG 兜底。封面接口：`GET /api/books/[id]/cover`
 - 书籍插图：EPUB / MOBI 中的图片在解析阶段提取到 `translations/<bookId>/images/`，原文与译文用 `![说明](../images/img-0001.jpg)` 占位保留，阅读器通过 `GET /api/books/[id]/images/[name]` 展示（加载失败显示占位卡片）；保存译文时若模型漏掉图片占位会自动补回
 - 插图文字翻译与重建：不使用 OCR 工具，而是通过 MCP `get_book_image`（或 `read_virtual_file` 读取 `/library/<bookId>/images/<name>`）把图片直接作为 MCP image content 喂给多模态大模型并附带提示词；模型识别外文文字、翻译为简体中文并重建图片（图像编辑/生成工具输出 base64，或生成完整 SVG），再用 `save_book_image` 提交。原图备份在 `translations/<bookId>/images/original/`，阅读器自动显示重建后的中文图片；无外文文字或已是中文的图片用 `mark_skipped: true` 标记
@@ -60,6 +61,8 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
 - `GET /api/vfs?path=/library`：列出虚拟目录（书籍文件夹 → `source/`、`chapters/`、`images/`、`toc.md`、`README.md`、`book.json`）
 - `GET /api/vfs/file?path=/library/<id>/chapters/0001.md`：读取虚拟文件（`?raw=1` 返回原始 Markdown）；PDF 书籍还可读取 `layout.json`、`pdf-translations.json`、`translated.pdf`
 - `GET /api/books/[id]/pdf?variant=original|translated`：在线查看 / 下载原始或版式译文 PDF（支持 Range）
+- `GET /api/reading-progress`：列出所有书籍的阅读进度
+- `GET / PUT / DELETE /api/books/[id]/reading-progress`：读取 / 保存 / 清除单本书的阅读进度（`kind` 为 `chapter` 或 `pdf`）
 
 ## MCP 接口
 

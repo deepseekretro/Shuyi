@@ -110,6 +110,20 @@ interface BookRecord {
   chapters: ChapterRecord[];
 }
 
+interface ReadingProgress {
+  bookId: string;
+  kind: "chapter" | "pdf";
+  chapterId?: string;
+  chapterIndex?: number;
+  chapterTitle?: string;
+  scrollRatio?: number;
+  page?: number;
+  pageCount?: number;
+  variant?: PdfVariant;
+  percent: number;
+  updatedAt: string;
+}
+
 interface VfsEntry {
   name: string;
   displayName: string;
@@ -214,6 +228,12 @@ function formatTime(iso?: string): string {
     second: "2-digit",
     hour12: false,
   });
+}
+function formatReadingPercent(percent?: number): string {
+  if (!percent || !Number.isFinite(percent) || percent <= 0) return "0";
+  if (percent >= 99.95) return "100";
+  if (percent < 1) return percent.toFixed(1);
+  return String(Math.round(percent));
 }
 function pathResolveVirtual(baseDir: string, target: string): string {
   const parts = `${baseDir}/${target}`.split("/").filter(Boolean);
@@ -462,6 +482,18 @@ export default function ShuyiApp() {
   const [progressPrefsLoaded, setProgressPrefsLoaded] = useState(false);
   const readerCardRef = useRef<HTMLDivElement>(null);
   const readerScrollRef = useRef<HTMLDivElement>(null);
+  const [readingProgress, setReadingProgress] = useState<
+    Record<string, ReadingProgress>
+  >({});
+  const readingProgressRef = useRef<Record<string, ReadingProgress>>({});
+  const pendingProgressRef = useRef<Map<string, ReadingProgress>>(new Map());
+  const progressFlushTimerRef = useRef<number | null>(null);
+  const scrollSaveTimerRef = useRef<number | null>(null);
+  const activeFileRef = useRef<VfsFile | null>(null);
+  const activeBookRef = useRef<BookRecord | null>(null);
+  const activePdfRef = useRef<{ bookId: string; variant: PdfVariant } | null>(
+    null,
+  );
 
   useEffect(() => {
     try {
@@ -520,6 +552,161 @@ export default function ShuyiApp() {
       // Ignore persistence failures.
     }
   }, [progressMinimized, progressPrefsLoaded]);
+
+  const flushReadingProgress = useCallback(async () => {
+    if (progressFlushTimerRef.current !== null) {
+      window.clearTimeout(progressFlushTimerRef.current);
+      progressFlushTimerRef.current = null;
+    }
+    const pending = Array.from(pendingProgressRef.current.values());
+    pendingProgressRef.current.clear();
+    await Promise.all(
+      pending.map(async (progress) => {
+        try {
+          const data = await api<{ progress: ReadingProgress }>(
+            `/api/books/${progress.bookId}/reading-progress`,
+            {
+              method: "PUT",
+              body: JSON.stringify(progress),
+              keepalive: true,
+            },
+          );
+          if (!pendingProgressRef.current.has(progress.bookId)) {
+            const next = {
+              ...readingProgressRef.current,
+              [progress.bookId]: data.progress,
+            };
+            readingProgressRef.current = next;
+            setReadingProgress(next);
+          }
+        } catch {
+          // Reading progress is best-effort; ignore transient failures.
+        }
+      }),
+    );
+  }, []);
+
+  const queueReadingProgress = useCallback(
+    (progress: ReadingProgress, immediate = false) => {
+      const next = {
+        ...readingProgressRef.current,
+        [progress.bookId]: progress,
+      };
+      readingProgressRef.current = next;
+      setReadingProgress(next);
+      pendingProgressRef.current.set(progress.bookId, progress);
+      if (immediate) {
+        void flushReadingProgress();
+        return;
+      }
+      if (progressFlushTimerRef.current !== null) return;
+      progressFlushTimerRef.current = window.setTimeout(() => {
+        progressFlushTimerRef.current = null;
+        void flushReadingProgress();
+      }, 700);
+    },
+    [flushReadingProgress],
+  );
+
+  const refreshReadingProgress = useCallback(async () => {
+    try {
+      const data = await api<{
+        progress: Record<string, ReadingProgress>;
+      }>("/api/reading-progress");
+      const next: Record<string, ReadingProgress> = { ...data.progress };
+      for (const [bookId, pending] of pendingProgressRef.current) {
+        next[bookId] = pending;
+      }
+      readingProgressRef.current = next;
+      setReadingProgress(next);
+    } catch {
+      // Ignore progress loading failures; reading still works without it.
+    }
+  }, []);
+
+  const captureChapterProgress = useCallback(
+    (immediate = false) => {
+      const el = readerScrollRef.current;
+      const file = activeFileRef.current;
+      const book = activeBookRef.current;
+      if (!el || !file?.chapterId || !book) return;
+      const chapterIndex = book.chapters.findIndex(
+        (chapter) => chapter.id === file.chapterId,
+      );
+      if (chapterIndex < 0) return;
+      const max = el.scrollHeight - el.clientHeight;
+      const ratio = max > 0 ? Math.min(1, Math.max(0, el.scrollTop / max)) : 1;
+      const total = book.chapters.length || 1;
+      const percent = Math.min(100, ((chapterIndex + ratio) / total) * 100);
+      const chapter = book.chapters[chapterIndex];
+      queueReadingProgress(
+        {
+          bookId: book.id,
+          kind: "chapter",
+          chapterId: file.chapterId,
+          chapterIndex,
+          chapterTitle: file.chapterTitle ?? chapter.title,
+          scrollRatio: Math.round(ratio * 10000) / 10000,
+          percent: Math.round(percent * 100) / 100,
+          updatedAt: new Date().toISOString(),
+        },
+        immediate,
+      );
+    },
+    [queueReadingProgress],
+  );
+
+  const handleReaderScroll = useCallback(() => {
+    if (scrollSaveTimerRef.current !== null) return;
+    scrollSaveTimerRef.current = window.setTimeout(() => {
+      scrollSaveTimerRef.current = null;
+      captureChapterProgress();
+    }, 250);
+  }, [captureChapterProgress]);
+
+  const handlePdfProgress = useCallback(
+    (info: { page: number; pageCount: number; variant: PdfVariant }) => {
+      const bookId = activePdfRef.current?.bookId;
+      if (!bookId) return;
+      const percent =
+        info.pageCount > 0
+          ? Math.min(100, (info.page / info.pageCount) * 100)
+          : 0;
+      queueReadingProgress({
+        bookId,
+        kind: "pdf",
+        page: info.page,
+        pageCount: info.pageCount,
+        variant: info.variant,
+        percent: Math.round(percent * 100) / 100,
+        updatedAt: new Date().toISOString(),
+      });
+    },
+    [queueReadingProgress],
+  );
+
+  useEffect(() => {
+    const onPageHide = () => {
+      if (scrollSaveTimerRef.current !== null) {
+        window.clearTimeout(scrollSaveTimerRef.current);
+        scrollSaveTimerRef.current = null;
+      }
+      captureChapterProgress(true);
+      void flushReadingProgress();
+    };
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      if (scrollSaveTimerRef.current !== null) {
+        window.clearTimeout(scrollSaveTimerRef.current);
+        scrollSaveTimerRef.current = null;
+      }
+      if (progressFlushTimerRef.current !== null) {
+        window.clearTimeout(progressFlushTimerRef.current);
+        progressFlushTimerRef.current = null;
+      }
+    };
+  }, [captureChapterProgress, flushReadingProgress]);
 
   const refreshHealth = useCallback(async () => {
     try {
@@ -619,6 +806,7 @@ export default function ShuyiApp() {
 
   const applyReaderTarget = useCallback(
     async (entry: ReaderHistoryEntry) => {
+      captureChapterProgress(true);
       if (entry.kind === "dir") {
         setActiveFile(null);
         setActivePdf(null);
@@ -642,7 +830,7 @@ export default function ShuyiApp() {
         openVfsFile(entry.path),
       ]);
     },
-    [loadVfs, openVfsFile],
+    [captureChapterProgress, loadVfs, openVfsFile],
   );
 
   const visitReaderTarget = useCallback(
@@ -672,23 +860,29 @@ export default function ShuyiApp() {
     [visitReaderTarget],
   );
 
-  const loadBookToc = useCallback(
-    async (bookId: string) => {
-      setReaderOpen(true);
-      setActiveFile(null);
-      setActivePdf(null);
+  const resetReaderHistory = useCallback(
+    (entries: ReaderHistoryEntry[]) => {
       historyRef.current = [];
       historyIndexRef.current = -1;
       setHistoryIndex(-1);
       setHistoryCount(0);
+      for (const entry of entries) pushHistory(entry);
+    },
+    [pushHistory],
+  );
+
+  const loadBookToc = useCallback(
+    async (bookId: string) => {
+      setReaderOpen(true);
       const dir = `/library/${bookId}`;
       const toc = `${dir}/toc.md`;
-      pushHistory({ kind: "dir", path: dir });
-      pushHistory({ kind: "file", path: toc });
-      await loadVfs(dir);
-      await openVfsFile(toc);
+      resetReaderHistory([
+        { kind: "dir", path: dir },
+        { kind: "file", path: toc },
+      ]);
+      await applyReaderTarget({ kind: "file", path: toc });
     },
-    [loadVfs, openVfsFile, pushHistory],
+    [applyReaderTarget, resetReaderHistory],
   );
 
   const startTranslation = useCallback(
@@ -725,7 +919,8 @@ export default function ShuyiApp() {
     void refreshHealth();
     void refreshUploads(true);
     void refreshBooks(true);
-  }, [refreshHealth, refreshUploads, refreshBooks]);
+    void refreshReadingProgress();
+  }, [refreshHealth, refreshUploads, refreshBooks, refreshReadingProgress]);
 
   const hasTranslatingBooks = useMemo(
     () => books.some((book) => book.status === "translating"),
@@ -799,6 +994,11 @@ export default function ShuyiApp() {
       setSelectedUploadId((prev) => (prev === id ? null : prev));
       setSelectedBookId((prev) => (prev === id ? null : prev));
       setActiveFile((prev) => (prev?.bookId === id ? null : prev));
+      pendingProgressRef.current.delete(id);
+      const nextProgress = { ...readingProgressRef.current };
+      delete nextProgress[id];
+      readingProgressRef.current = nextProgress;
+      setReadingProgress(nextProgress);
       void refreshBooks(true);
       showPolishedToast({
         title: "已删除上传文件",
@@ -887,13 +1087,49 @@ export default function ShuyiApp() {
       setReaderOpen(true);
       const book = bookById.get(bookId);
       if (book?.status === "done") {
+        const saved = readingProgressRef.current[bookId];
+        const dir = `/library/${bookId}`;
+        if (saved?.kind === "pdf" && book.sourceType === "pdf") {
+          const variant: PdfVariant =
+            saved.variant === "original" || !book.translatedPdfFile
+              ? "original"
+              : "translated";
+          const target: ReaderHistoryEntry = {
+            kind: "pdf",
+            path: `${dir}/pdf`,
+            variant,
+          };
+          resetReaderHistory([{ kind: "dir", path: dir }, target]);
+          await applyReaderTarget(target);
+          return;
+        }
+        if (saved?.kind === "chapter" && saved.chapterId) {
+          const chapter = book.chapters.find(
+            (item) => item.id === saved.chapterId,
+          );
+          if (chapter) {
+            const target: ReaderHistoryEntry = {
+              kind: "file",
+              path: `${dir}/chapters/${chapter.id}.md`,
+            };
+            resetReaderHistory([{ kind: "dir", path: dir }, target]);
+            await applyReaderTarget(target);
+            return;
+          }
+        }
         await loadBookToc(bookId);
       } else {
         setActiveFile(null);
         setActivePdf(null);
       }
     },
-    [bookById, loadBookToc, uploads],
+    [
+      applyReaderTarget,
+      bookById,
+      loadBookToc,
+      resetReaderHistory,
+      uploads,
+    ],
   );
 
   const handleBookSelect = useCallback(
@@ -946,8 +1182,17 @@ export default function ShuyiApp() {
 
   const openPdfReader = useCallback(
     (book: BookRecord, variant?: PdfVariant) => {
+      const saved = readingProgressRef.current[book.id];
+      const savedVariant =
+        saved?.kind === "pdf" && saved.variant === "original"
+          ? "original"
+          : saved?.kind === "pdf" && saved.variant === "translated" && book.translatedPdfFile
+            ? "translated"
+            : null;
       const targetVariant: PdfVariant =
-        variant ?? (book.translatedPdfFile ? "translated" : "original");
+        variant ??
+        savedVariant ??
+        (book.translatedPdfFile ? "translated" : "original");
       setSelectedBookId(book.id);
       setSelectedUploadId(null);
       setExpandedBookId(book.id);
@@ -1004,9 +1249,10 @@ export default function ShuyiApp() {
   }, [readerFullscreen, enterReaderFullscreen, exitReaderFullscreen]);
 
   const closeReader = useCallback(() => {
+    captureChapterProgress(true);
     exitReaderFullscreen();
     setReaderOpen(false);
-  }, [exitReaderFullscreen]);
+  }, [captureChapterProgress, exitReaderFullscreen]);
 
   useEffect(() => {
     const onChange = () => {
@@ -1026,13 +1272,69 @@ export default function ShuyiApp() {
   }, [readerFullscreen]);
 
   useEffect(() => {
-    readerScrollRef.current?.scrollTo({ top: 0 });
+    const el = readerScrollRef.current;
+    const file = activeFile;
+    if (!el || !file) return;
+    const saved = file.chapterId
+      ? readingProgressRef.current[file.bookId]
+      : undefined;
+    const ratio =
+      saved &&
+      saved.kind === "chapter" &&
+      saved.chapterId === file.chapterId
+        ? Math.min(1, Math.max(0, saved.scrollRatio ?? 0))
+        : 0;
+    const applyScroll = () => {
+      const max = el.scrollHeight - el.clientHeight;
+      el.scrollTop = ratio > 0 && max > 0 ? Math.round(max * ratio) : 0;
+    };
+    applyScroll();
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      applyScroll();
+      raf2 = window.requestAnimationFrame(applyScroll);
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
   }, [activeFile?.path]);
 
   const activeReaderBookId = activeFile?.bookId ?? activePdf?.bookId ?? null;
   const activeBook = activeReaderBookId
     ? (bookById.get(activeReaderBookId) ?? null)
     : null;
+  activeFileRef.current = activeFile;
+  activeBookRef.current = activeBook;
+  activePdfRef.current = activePdf;
+
+  useEffect(() => {
+    if (!activeFile?.chapterId || !activeBook) return;
+    const chapterIndex = activeBook.chapters.findIndex(
+      (chapter) => chapter.id === activeFile.chapterId,
+    );
+    if (chapterIndex < 0) return;
+    const saved = readingProgressRef.current[activeBook.id];
+    const ratio =
+      saved &&
+      saved.kind === "chapter" &&
+      saved.chapterId === activeFile.chapterId
+        ? Math.min(1, Math.max(0, saved.scrollRatio ?? 0))
+        : 0;
+    const total = activeBook.chapters.length || 1;
+    const percent = Math.min(100, ((chapterIndex + ratio) / total) * 100);
+    const chapter = activeBook.chapters[chapterIndex];
+    queueReadingProgress({
+      bookId: activeBook.id,
+      kind: "chapter",
+      chapterId: activeFile.chapterId,
+      chapterIndex,
+      chapterTitle: activeFile.chapterTitle ?? chapter.title,
+      scrollRatio: ratio,
+      percent: Math.round(percent * 100) / 100,
+      updatedAt: new Date().toISOString(),
+    });
+  }, [activeFile?.path, activeFile?.chapterId, activeBook, queueReadingProgress]);
   const activeChapterIndex =
     activeFile?.chapterId && activeBook
       ? activeBook.chapters.findIndex((chapter) => chapter.id === activeFile.chapterId)
@@ -1204,6 +1506,34 @@ export default function ShuyiApp() {
     </span>
   );
 
+  const renderBookReadingProgress = (bookId: string) => {
+    const progress = readingProgress[bookId];
+    if (!progress) return null;
+    const percent = Math.max(0, Math.min(100, progress.percent || 0));
+    const label =
+      progress.kind === "pdf"
+        ? `第 ${progress.page ?? 1}${progress.pageCount ? ` / ${progress.pageCount}` : ""} 页`
+        : progress.chapterTitle
+          ? `读至 ${progress.chapterTitle}`
+          : "阅读中";
+    return (
+      <div className="space-y-1 pt-0.5">
+        <div className="flex items-center justify-between gap-1 text-[10px] text-muted-foreground">
+          <span className="min-w-0 truncate">{label}</span>
+          <span className="shrink-0 font-mono tabular-nums text-emerald-700">
+            {formatReadingPercent(percent)}%
+          </span>
+        </div>
+        <div className="h-1 overflow-hidden rounded-full bg-muted">
+          <div
+            className="h-full rounded-full bg-emerald-400 transition-[width]"
+            style={{ width: `${Math.max(percent > 0 ? 2 : 0, percent)}%` }}
+          />
+        </div>
+      </div>
+    );
+  };
+
   const renderBookToc = (book: BookRecord, fill = false) => (
     <div
       className={cn(
@@ -1275,6 +1605,10 @@ export default function ShuyiApp() {
         {book.chapters.map((chapter) => {
           const chapterPath = `/library/${book.id}/chapters/${chapter.id}.md`;
           const active = activeFile?.path === chapterPath;
+          const savedProgress = readingProgress[book.id];
+          const lastRead =
+            savedProgress?.kind === "chapter" &&
+            savedProgress.chapterId === chapter.id;
           return (
             <button
               key={chapter.id}
@@ -1291,6 +1625,12 @@ export default function ShuyiApp() {
                 {chapter.index}
               </span>
               <span className="min-w-0 flex-1 truncate">{chapter.title}</span>
+              {lastRead && !active ? (
+                <span
+                  className="size-1.5 shrink-0 rounded-full bg-emerald-500"
+                  title="上次读到"
+                />
+              ) : null}
               {chapter.status && chapter.status !== "done" ? (
                 <span
                   className="size-1.5 shrink-0 rounded-full bg-amber-400"
@@ -1504,6 +1844,46 @@ export default function ShuyiApp() {
                         </span>
                       ) : null}
                     </div>
+                    {readingProgress[readingBook.id] ? (
+                      <div className="space-y-1 pt-1.5 text-left">
+                        <div className="flex items-center justify-between gap-1 text-[10px] text-muted-foreground">
+                          <span>阅读进度</span>
+                          <span className="font-mono tabular-nums text-emerald-700">
+                            {formatReadingPercent(
+                              readingProgress[readingBook.id].percent,
+                            )}
+                            %
+                          </span>
+                        </div>
+                        <div className="h-1 overflow-hidden rounded-full bg-muted">
+                          <div
+                            className="h-full rounded-full bg-emerald-400"
+                            style={{
+                              width: `${Math.max(
+                                readingProgress[readingBook.id].percent > 0
+                                  ? 2
+                                  : 0,
+                                Math.min(
+                                  100,
+                                  readingProgress[readingBook.id].percent || 0,
+                                ),
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                        <p className="truncate text-[10px] text-muted-foreground">
+                          {readingProgress[readingBook.id].kind === "pdf"
+                            ? `第 ${readingProgress[readingBook.id].page ?? 1}${
+                                readingProgress[readingBook.id].pageCount
+                                  ? ` / ${readingProgress[readingBook.id].pageCount}`
+                                  : ""
+                              } 页`
+                            : readingProgress[readingBook.id].chapterTitle
+                              ? `读至：${readingProgress[readingBook.id].chapterTitle}`
+                              : "阅读中"}
+                        </p>
+                      </div>
+                    ) : null}
                   </div>
                   {readingBook.status === "error" ? (
                     <div className="w-full space-y-1.5 rounded-lg border border-destructive/40 bg-destructive/10 px-2 py-1.5">
@@ -1595,6 +1975,7 @@ export default function ShuyiApp() {
                 onClick={() => {
                   void refreshUploads();
                   void refreshBooks();
+                  void refreshReadingProgress();
                   void loadVfs(vfsPath);
                 }}
                 className="inline-flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md border border-border/80 bg-card/70 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
@@ -1629,7 +2010,13 @@ export default function ShuyiApp() {
                   <p className="truncate text-xs font-semibold">书籍目录</p>
                   <p className="truncate text-[10px] text-muted-foreground">
                     {readingBook
-                      ? `${readingBook.titleZh} · ${readingBook.chapters.length} 章`
+                      ? `${readingBook.titleZh} · ${readingBook.chapters.length} 章${
+                          readingProgress[readingBook.id]
+                            ? ` · 已读 ${formatReadingPercent(
+                                readingProgress[readingBook.id].percent,
+                              )}%`
+                            : ""
+                        }`
                       : readingUpload
                         ? readingUpload.name
                         : "选择一本书开始阅读"}
@@ -1675,6 +2062,7 @@ export default function ShuyiApp() {
                     onClick={() => {
                       void refreshUploads(true);
                       void refreshBooks(true);
+                      void refreshReadingProgress();
                     }}
                     aria-label="刷新列表"
                     title="刷新列表"
@@ -1733,6 +2121,7 @@ export default function ShuyiApp() {
                             <p className="truncate text-[10px] text-muted-foreground">
                               {book.authorZh || book.author || book.title}
                             </p>
+                            {renderBookReadingProgress(book.id)}
                             <div className="mt-auto flex items-center justify-between gap-1.5 pt-1.5">
                               {renderBookStatus(book)}
                               {book.status === "done" ? (
@@ -1831,6 +2220,7 @@ export default function ShuyiApp() {
                           <p className="truncate text-[10px] text-muted-foreground">
                             {upload.name}
                           </p>
+                          {book ? renderBookReadingProgress(book.id) : null}
                           <div className="mt-auto flex items-center justify-between gap-1.5 pt-1.5">
                             {book ? (
                               renderBookStatus(book)
@@ -2362,6 +2752,12 @@ export default function ShuyiApp() {
               translatedUpdatedAt={activeBook?.translatedPdfUpdatedAt}
               pdfBuildError={activeBook?.pdfBuildError}
               initialVariant={activePdf.variant}
+              initialPage={
+                readingProgress[activePdf.bookId]?.kind === "pdf" &&
+                readingProgress[activePdf.bookId]?.variant === activePdf.variant
+                  ? readingProgress[activePdf.bookId]?.page
+                  : undefined
+              }
               fullscreen={readerFullscreen}
               onVariantChange={(nextVariant) =>
                 void visitReaderTarget({
@@ -2370,6 +2766,7 @@ export default function ShuyiApp() {
                   variant: nextVariant,
                 })
               }
+              onProgress={handlePdfProgress}
             />
           ) : fileLoading ? (
             <div className="flex min-h-[320px] flex-1 flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
@@ -2379,6 +2776,7 @@ export default function ShuyiApp() {
           ) : activeFile ? (
             <div
               ref={readerScrollRef}
+              onScroll={handleReaderScroll}
               className="reader-scroll min-h-0 flex-1 overflow-x-hidden px-4 py-3 sm:px-5"
             >
               {activeFile.name.endsWith(".json") ? (
@@ -2458,6 +2856,7 @@ export default function ShuyiApp() {
                         ) : null}
                       </div>
                     ) : null}
+                    {detailBook ? renderBookReadingProgress(detailBook.id) : null}
                   </div>
                 </div>
                 {detailBook?.status === "error" ? (
@@ -2467,13 +2866,25 @@ export default function ShuyiApp() {
                 ) : null}
                 <div className="flex flex-wrap items-center gap-2">
                   {detailBook?.status === "done" ? (
-                    <HaloButton
-                      type="button"
-                      onClick={() => void loadBookToc(detailBook.id)}
-                    >
-                      <FolderOpen className="size-4" />
-                      打开目录
-                    </HaloButton>
+                    <>
+                      <HaloButton
+                        type="button"
+                        onClick={() => void openBook(detailBook.id)}
+                      >
+                        <BookOpen className="size-4" />
+                        {readingProgress[detailBook.id]
+                          ? "继续阅读"
+                          : "开始阅读"}
+                      </HaloButton>
+                      <button
+                        type="button"
+                        onClick={() => void loadBookToc(detailBook.id)}
+                        className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-border/80 bg-card/70 px-3.5 text-xs font-medium text-foreground transition-colors hover:border-ring/60 hover:bg-muted"
+                      >
+                        <FolderOpen className="size-3.5" />
+                        打开目录
+                      </button>
+                    </>
                   ) : detailBook?.status === "error" ? (
                     <HaloButton
                       type="button"

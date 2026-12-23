@@ -38,8 +38,14 @@ interface PdfReaderProps {
   translatedUpdatedAt?: string;
   pdfBuildError?: string;
   initialVariant?: PdfVariant;
+  initialPage?: number;
   fullscreen?: boolean;
   onVariantChange?: (variant: PdfVariant) => void;
+  onProgress?: (progress: {
+    page: number;
+    pageCount: number;
+    variant: PdfVariant;
+  }) => void;
 }
 
 const MIN_SCALE = 0.3;
@@ -71,8 +77,10 @@ const PdfReader = forwardRef<PdfReaderHandle, PdfReaderProps>(function PdfReader
     translatedUpdatedAt,
     pdfBuildError,
     initialVariant,
+    initialPage,
     fullscreen = false,
     onVariantChange,
+    onProgress,
   },
   ref,
 ) {
@@ -96,6 +104,8 @@ const PdfReader = forwardRef<PdfReaderHandle, PdfReaderProps>(function PdfReader
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const renderTaskRef = useRef<any>(null);
+  const initialPageRef = useRef(initialPage);
+  initialPageRef.current = initialPage;
 
   useEffect(() => {
     if (!hasTranslated && variant === "translated") setVariant("original");
@@ -147,6 +157,13 @@ const PdfReader = forwardRef<PdfReaderHandle, PdfReaderProps>(function PdfReader
           void doc.destroy?.();
           return;
         }
+        const requestedPage = Number(initialPageRef.current);
+        const startPage =
+          Number.isFinite(requestedPage) && requestedPage >= 1
+            ? Math.min(doc.numPages, Math.max(1, Math.round(requestedPage)))
+            : 1;
+        setPage(startPage);
+        setPageInput(String(startPage));
         setPdfDoc(doc);
         setNumPages(doc.numPages);
         setLoading(false);
@@ -231,6 +248,11 @@ const PdfReader = forwardRef<PdfReaderHandle, PdfReaderProps>(function PdfReader
   useEffect(() => {
     setPageInput(String(page));
   }, [page]);
+
+  useEffect(() => {
+    if (!pdfDoc || !numPages) return;
+    onProgress?.({ page, pageCount: numPages, variant });
+  }, [pdfDoc, numPages, page, variant, onProgress]);
 
   const goToPage = useCallback(
     (target: number) => {
