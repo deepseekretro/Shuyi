@@ -2656,12 +2656,283 @@ export async function planBookTranslation(
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* Translation content-quality verification                            */
+/* ------------------------------------------------------------------ */
+
+export interface VerifyContentOptions {
+  /** Treat warnings as failures too (default false: warnings never flip ok). */
+  strict?: boolean;
+  /** Offset for per-chapter stats (default 0). */
+  offset?: number;
+  /** Maximum per-chapter stats to return (default 100, max 500). */
+  limit?: number;
+}
+
+export interface ChapterVerificationStats {
+  chapter: number;
+  chapterId: string;
+  title: string;
+  sourceTitle: string;
+  sourceChars: number;
+  translatedChars: number;
+  charRatio: number;
+  cjkChars: number;
+  latinChars: number;
+  letterChars: number;
+  cjkRatio: number;
+  sourceHeadings: number;
+  translatedHeadings: number;
+  sourceParagraphs: number;
+  translatedParagraphs: number;
+  missingNumbers: string[];
+  glossaryMissing: Array<{ source: string; target: string }>;
+  suspicious: boolean;
+  reasons: string[];
+}
+
+const VERIFY_MIN_SOURCE_CHARS = 80;
+const VERIFY_MIN_CJK_RATIO = 0.15;
+const VERIFY_MAX_CHAPTER_LIMIT = 500;
+const VERIFY_DEFAULT_CHAPTER_LIMIT = 100;
+
+function roundRatio(value: number, digits = 3): number {
+  if (!Number.isFinite(value)) return 0;
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+/** Strip Markdown noise (image paths, URLs, code, markers) before counting/analysis. */
+export function stripMarkdownForAnalysis(markdown: string): string {
+  return markdown
+    .replace(/\r\n?/g, "\n")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(/`[^`\n]*`/g, " ")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/!\[[^\]]*\]\[[^\]]*\]/g, " ")
+    .replace(/^>\s*\[图片占位\][^\n]*$/gm, " ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^\s*[-*+]\s+/gm, "")
+    .replace(/^\s*\d+[.)]\s+/gm, "")
+    .replace(/[*_~>#|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Extract normalized Arabic numeric tokens (years, percentages, decimals, etc.)
+ * from Markdown. Single-digit plain integers are skipped because Chinese prose
+ * often writes them as Chinese numerals (e.g. "3" -> "三"), which would create
+ * noisy false positives; percentages and decimals are always kept.
+ */
+export function extractVerificationNumbers(markdown: string): string[] {
+  let cleaned = stripMarkdownForAnalysis(markdown)
+    .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/％/g, "%")
+    // Normalize thousands separators (1,234,567 -> 1234567) without touching lists like "1,2,3".
+    .replace(/\d{1,3}(?:,\d{3})+(?:\.\d+)?/g, (match) => match.replace(/,/g, ""));
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  for (const match of cleaned.matchAll(/(\d+(?:\.\d+)?)(\s*%)?/g)) {
+    const hasPercent = Boolean(match[2]);
+    let [intPart, fracPart] = match[1].split(".");
+    const hadDecimal = Boolean(fracPart);
+    intPart = intPart.replace(/^0+(?=\d)/, "");
+    if (fracPart) fracPart = fracPart.replace(/0+$/, "");
+    const numeric = fracPart ? `${intPart}.${fracPart}` : intPart;
+    if (!hasPercent && !hadDecimal && intPart.length < 2) continue;
+    const token = hasPercent ? `${numeric}%` : numeric;
+    if (seen.has(token)) continue;
+    seen.add(token);
+    tokens.push(token);
+  }
+  return tokens;
+}
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Case-insensitive term match with ASCII word boundaries to avoid substring noise. */
+export function glossaryTermOccurs(haystack: string, term: string): boolean {
+  const needle = term.trim().normalize("NFKC");
+  if (!needle) return false;
+  const text = haystack.normalize("NFKC");
+  const isAsciiWord = (ch: string) => /[A-Za-z0-9]/.test(ch);
+  const first = needle[0] ?? "";
+  const last = needle[needle.length - 1] ?? "";
+  const body = escapeRegExpLiteral(needle).replace(/\s+/g, "\\s+");
+  const pattern = `${isAsciiWord(first) ? "(?<![A-Za-z0-9])" : ""}${body}${isAsciiWord(last) ? "(?![A-Za-z0-9])" : ""}`;
+  try {
+    return new RegExp(pattern, "iu").test(text);
+  } catch {
+    return text.toLowerCase().includes(needle.toLowerCase());
+  }
+}
+
+function countCjkChars(text: string): number {
+  return text.match(/[\u3400-\u9fff]/g)?.length ?? 0;
+}
+
+function countLatinChars(text: string): number {
+  return text.match(/[A-Za-z\u00c0-\u024f]/g)?.length ?? 0;
+}
+
+function countLetterChars(text: string): number {
+  return text.match(/\p{L}/gu)?.length ?? 0;
+}
+
+function countVisibleChars(text: string): number {
+  return text.replace(/\s+/g, "").length;
+}
+
+function structureCounts(markdown: string): { headings: number; paragraphs: number } {
+  const blocks = parseTranslatedMarkdownBlocks(markdown);
+  let headings = 0;
+  let paragraphs = 0;
+  for (const block of blocks) {
+    if (block.kind === "heading") headings += 1;
+    else if (block.text.trim()) paragraphs += 1;
+  }
+  return { headings, paragraphs };
+}
+
+function structureMismatchReasons(
+  source: { headings: number; paragraphs: number },
+  translated: { headings: number; paragraphs: number },
+): string[] {
+  const reasons: string[] = [];
+  const headingDiff = Math.abs(source.headings - translated.headings);
+  if (
+    (source.headings > 0 && translated.headings === 0) ||
+    (source.headings >= 2 && headingDiff >= Math.max(2, Math.ceil(source.headings * 0.5)))
+  ) {
+    reasons.push(
+      `heading count mismatch (source ${source.headings}, translation ${translated.headings})`,
+    );
+  }
+  const paragraphDiff = Math.abs(source.paragraphs - translated.paragraphs);
+  if (
+    (source.paragraphs >= 2 && translated.paragraphs === 0) ||
+    (source.paragraphs >= 4 &&
+      paragraphDiff >= Math.max(3, Math.ceil(source.paragraphs * 0.5)))
+  ) {
+    reasons.push(
+      `paragraph count mismatch (source ${source.paragraphs}, translation ${translated.paragraphs})`,
+    );
+  }
+  return reasons;
+}
+
+function chapterContentStats(params: {
+  chapter: number;
+  chapterId: string;
+  title: string;
+  sourceTitle: string;
+  sourceText: string;
+  translatedText: string;
+  glossaryEntries: GlossaryEntry[];
+  isPdf: boolean;
+}): ChapterVerificationStats {
+  const {
+    chapter,
+    chapterId,
+    title,
+    sourceTitle,
+    sourceText,
+    translatedText,
+    glossaryEntries,
+    isPdf,
+  } = params;
+  const sourcePlain = stripMarkdownForAnalysis(sourceText);
+  const translatedPlain = stripMarkdownForAnalysis(translatedText);
+  const sourceChars = countVisibleChars(sourcePlain);
+  const translatedChars = countVisibleChars(translatedPlain);
+  const charRatio = sourceChars > 0 ? roundRatio(translatedChars / sourceChars) : 1;
+  const cjkChars = countCjkChars(translatedPlain);
+  const latinChars = countLatinChars(translatedPlain);
+  const letterChars = countLetterChars(translatedPlain);
+  const cjkRatio = roundRatio(cjkChars / Math.max(1, letterChars));
+  const sourceStructure = structureCounts(sourceText);
+  const translatedStructure = structureCounts(translatedText);
+
+  const reasons: string[] = [];
+  const minRatio = isPdf ? 0.12 : 0.18;
+  // Source-language agnostic: any chapter with real text should have a
+  // comparable amount of translation and should predominantly be Chinese
+  // (when the source itself is Chinese this naturally passes).
+  const sourceExpectsTranslation = sourceChars >= VERIFY_MIN_SOURCE_CHARS;
+  if (sourceExpectsTranslation) {
+    if (charRatio < minRatio) {
+      reasons.push(
+        `low translation ratio ${charRatio} (source ${sourceChars} chars, translation ${translatedChars} chars)`,
+      );
+    }
+    if (translatedChars >= 20 && cjkRatio < VERIFY_MIN_CJK_RATIO) {
+      reasons.push(
+        `low Chinese ratio ${cjkRatio} (possibly untranslated)`,
+      );
+    }
+  }
+  if (!isPdf) {
+    reasons.push(...structureMismatchReasons(sourceStructure, translatedStructure));
+  }
+
+  const translatedNumbers = new Set(extractVerificationNumbers(translatedText));
+  const missingNumbers = extractVerificationNumbers(sourceText).filter(
+    (token) => !translatedNumbers.has(token),
+  );
+
+  const glossaryMissing: Array<{ source: string; target: string }> = [];
+  for (const entry of glossaryEntries) {
+    const sourceTerm = String(entry.source ?? "").trim();
+    const targetTerm = String(entry.target ?? "").trim();
+    if (!sourceTerm || !targetTerm) continue;
+    if (!glossaryTermOccurs(sourcePlain, sourceTerm)) continue;
+    if (!glossaryTermOccurs(translatedPlain, targetTerm)) {
+      glossaryMissing.push({ source: sourceTerm, target: targetTerm });
+    }
+  }
+
+  return {
+    chapter,
+    chapterId,
+    title,
+    sourceTitle,
+    sourceChars,
+    translatedChars,
+    charRatio,
+    cjkChars,
+    latinChars,
+    letterChars,
+    cjkRatio,
+    sourceHeadings: sourceStructure.headings,
+    translatedHeadings: translatedStructure.headings,
+    sourceParagraphs: sourceStructure.paragraphs,
+    translatedParagraphs: translatedStructure.paragraphs,
+    missingNumbers,
+    glossaryMissing,
+    suspicious: reasons.length > 0,
+    reasons,
+  };
+}
+
 /**
  * Server-side end-to-end verification of a translated book. Reads chapters,
  * source files, layout.json, README.md, toc.md and translated.pdf on the
- * server so it works identically over remote MCP.
+ * server so it works identically over remote MCP. Content-quality findings
+ * (coverage, CJK ratio, structure, numbers, glossary, images) are reported as
+ * warnings plus structured `quality`/`contentChecks` fields so existing
+ * hard checks keep their meaning; pass `strict: true` to make warnings fail.
  */
-export async function verifyBookTranslation(bookIdInput: string) {
+export async function verifyBookTranslation(
+  bookIdInput: string,
+  options: VerifyContentOptions = {},
+) {
   const bookId = validateBookId(String(bookIdInput || "").trim());
   const job = await getTranslationJob(bookId);
   const book = job.book;
@@ -2674,6 +2945,18 @@ export async function verifyBookTranslation(bookIdInput: string) {
   const blockMismatches: Array<{ chapter: number; blocks: number; expected: number }> = [];
   const missingImagePlaceholders: Array<{ chapter: number; missing: string[] }> = [];
   const imageOrderMismatches: Array<{ chapter: number }> = [];
+  const allChapterStats: ChapterVerificationStats[] = [];
+  const glossaryEntries = job.glossary?.entries ?? [];
+
+  const strict = options.strict === true;
+  const rawOffset = Number(options.offset);
+  const offset =
+    Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
+  const rawLimit = Number(options.limit);
+  const limit =
+    Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.min(VERIFY_MAX_CHAPTER_LIMIT, Math.floor(rawLimit))
+      : VERIFY_DEFAULT_CHAPTER_LIMIT;
 
   if (book.status !== "done") {
     issues.push(`book.status is ${book.status ?? "unknown"} (expected done)`);
@@ -2752,6 +3035,18 @@ export async function verifyBookTranslation(bookIdInput: string) {
         imageOrderMismatches.push({ chapter: entry.index });
       }
     }
+    allChapterStats.push(
+      chapterContentStats({
+        chapter: entry.index,
+        chapterId: entry.id,
+        title: entry.title,
+        sourceTitle: entry.sourceTitle ?? chapter?.sourceTitle ?? chapter?.title ?? entry.title,
+        sourceText,
+        translatedText: chapterText,
+        glossaryEntries,
+        isPdf,
+      }),
+    );
   }
 
   if (nonChineseTitles.length > 0) {
@@ -2770,6 +3065,175 @@ export async function verifyBookTranslation(bookIdInput: string) {
       `image placeholder order differs in ${imageOrderMismatches.length} chapter(s)`,
     );
   }
+
+  const suspiciousChapters = allChapterStats
+    .filter((stats) => stats.suspicious)
+    .map((stats) => ({
+      chapter: stats.chapter,
+      chapterId: stats.chapterId,
+      title: stats.title,
+      reasons: stats.reasons,
+      sourceChars: stats.sourceChars,
+      translatedChars: stats.translatedChars,
+      charRatio: stats.charRatio,
+      cjkRatio: stats.cjkRatio,
+    }));
+  const missingNumbers = allChapterStats.flatMap((stats) =>
+    stats.missingNumbers.map((number) => ({ chapter: stats.chapter, number })),
+  );
+  const glossaryInconsistencies = allChapterStats.flatMap((stats) =>
+    stats.glossaryMissing.map((item) => ({
+      chapter: stats.chapter,
+      source: item.source,
+      target: item.target,
+    })),
+  );
+  const headingMismatches = allChapterStats
+    .filter(
+      (stats) =>
+        stats.reasons.some((reason) => reason.startsWith("heading count mismatch")),
+    )
+    .map((stats) => ({
+      chapter: stats.chapter,
+      source: stats.sourceHeadings,
+      translated: stats.translatedHeadings,
+    }));
+  const paragraphMismatches = allChapterStats
+    .filter(
+      (stats) =>
+        stats.reasons.some((reason) => reason.startsWith("paragraph count mismatch")),
+    )
+    .map((stats) => ({
+      chapter: stats.chapter,
+      source: stats.sourceParagraphs,
+      translated: stats.translatedParagraphs,
+    }));
+
+  const maxWarningMessages = 50;
+  const suspiciousStats = allChapterStats.filter((stats) => stats.suspicious);
+  for (const stats of suspiciousStats.slice(0, maxWarningMessages)) {
+    warnings.push(
+      `chapter ${stats.chapter} content warning: ${stats.reasons.join("; ")}`,
+    );
+  }
+  if (suspiciousStats.length > maxWarningMessages) {
+    warnings.push(
+      `... and ${suspiciousStats.length - maxWarningMessages} more chapter(s) with content warnings`,
+    );
+  }
+  const missingNumberChapters = allChapterStats.filter(
+    (stats) => stats.missingNumbers.length > 0,
+  );
+  for (const stats of missingNumberChapters.slice(0, maxWarningMessages)) {
+    const shown = stats.missingNumbers.slice(0, 20);
+    const more =
+      stats.missingNumbers.length > shown.length
+        ? ` (+${stats.missingNumbers.length - shown.length} more)`
+        : "";
+    warnings.push(
+      `chapter ${stats.chapter}: missing number(s) ${shown.join(", ")}${more}`,
+    );
+  }
+  if (missingNumberChapters.length > maxWarningMessages) {
+    warnings.push(
+      `... and ${missingNumberChapters.length - maxWarningMessages} more chapter(s) with missing numbers`,
+    );
+  }
+  const glossaryChapterStats = allChapterStats.filter(
+    (stats) => stats.glossaryMissing.length > 0,
+  );
+  for (const stats of glossaryChapterStats.slice(0, maxWarningMessages)) {
+    const shown = stats.glossaryMissing.slice(0, 10);
+    const more =
+      stats.glossaryMissing.length > shown.length
+        ? ` (+${stats.glossaryMissing.length - shown.length} more)`
+        : "";
+    warnings.push(
+      `chapter ${stats.chapter}: glossary terms not matched: ${shown
+        .map((item) => `"${item.source}" → "${item.target}"`)
+        .join("; ")}${more}`,
+    );
+  }
+  if (glossaryChapterStats.length > maxWarningMessages) {
+    warnings.push(
+      `... and ${glossaryChapterStats.length - maxWarningMessages} more chapter(s) with glossary inconsistencies`,
+    );
+  }
+
+  const totalSourceChars = allChapterStats.reduce(
+    (sum, stats) => sum + stats.sourceChars,
+    0,
+  );
+  const totalTranslatedChars = allChapterStats.reduce(
+    (sum, stats) => sum + stats.translatedChars,
+    0,
+  );
+  const totalCjkChars = allChapterStats.reduce((sum, stats) => sum + stats.cjkChars, 0);
+  const totalLatinChars = allChapterStats.reduce(
+    (sum, stats) => sum + stats.latinChars,
+    0,
+  );
+  const totalLetterChars = allChapterStats.reduce(
+    (sum, stats) => sum + stats.letterChars,
+    0,
+  );
+  const quality = {
+    analyzedChapters: allChapterStats.length,
+    sourceChars: totalSourceChars,
+    translatedChars: totalTranslatedChars,
+    charRatio:
+      totalSourceChars > 0
+        ? roundRatio(totalTranslatedChars / totalSourceChars)
+        : 1,
+    cjkChars: totalCjkChars,
+    latinChars: totalLatinChars,
+    cjkRatio: roundRatio(totalCjkChars / Math.max(1, totalLetterChars)),
+    suspiciousChapterCount: suspiciousChapters.length,
+    suspiciousChapterIndexes: suspiciousChapters.map((item) => item.chapter),
+    lowRatioChapterIndexes: allChapterStats
+      .filter((stats) => stats.reasons.some((reason) => reason.startsWith("low translation ratio")))
+      .map((stats) => stats.chapter),
+    untranslatedChapterIndexes: allChapterStats
+      .filter((stats) => stats.reasons.some((reason) => reason.startsWith("low Chinese ratio")))
+      .map((stats) => stats.chapter),
+    structureMismatchChapterIndexes: allChapterStats
+      .filter((stats) =>
+        stats.reasons.some(
+          (reason) =>
+            reason.startsWith("heading count mismatch") ||
+            reason.startsWith("paragraph count mismatch"),
+        ),
+      )
+      .map((stats) => stats.chapter),
+    missingNumberCount: missingNumbers.length,
+    missingNumberChapterIndexes: missingNumberChapters.map((stats) => stats.chapter),
+    glossaryInconsistencyCount: glossaryInconsistencies.length,
+    glossaryInconsistentChapterIndexes: glossaryChapterStats.map((stats) => stats.chapter),
+    glossaryEntriesChecked: glossaryEntries.length,
+    missingImagePlaceholderCount: missingImagePlaceholders.reduce(
+      (sum, item) => sum + item.missing.length,
+      0,
+    ),
+    missingImagePlaceholderChapters: missingImagePlaceholders.length,
+    imageOrderMismatchChapters: imageOrderMismatches.length,
+    blockMismatchChapters: blockMismatches.length,
+    nonChineseTitleCount: nonChineseTitles.length,
+    thresholds: {
+      minSourceChars: VERIFY_MIN_SOURCE_CHARS,
+      minTranslationRatio: isPdf ? 0.12 : 0.18,
+      minCjkRatio: VERIFY_MIN_CJK_RATIO,
+    },
+  };
+  const pagedChapters = allChapterStats.slice(offset, offset + limit);
+  const hasMore = offset + pagedChapters.length < allChapterStats.length;
+  const pagination = {
+    total: allChapterStats.length,
+    offset,
+    limit,
+    returned: pagedChapters.length,
+    hasMore,
+    nextOffset: hasMore ? offset + pagedChapters.length : null,
+  };
 
   if (isPdf) {
     if (!job.pdf?.translatedPdfFile) {
@@ -2793,7 +3257,8 @@ export async function verifyBookTranslation(bookIdInput: string) {
   }
 
   return {
-    ok: issues.length === 0,
+    ok: issues.length === 0 && (!strict || warnings.length === 0),
+    strict,
     bookId,
     titleZh: book.titleZh,
     authorZh: book.authorZh,
@@ -2817,6 +3282,20 @@ export async function verifyBookTranslation(bookIdInput: string) {
     blockMismatches,
     missingImagePlaceholders,
     imageOrderMismatches,
+    suspiciousChapters,
+    missingNumbers,
+    glossaryInconsistencies,
+    quality,
+    contentChecks: {
+      summary: quality,
+      suspiciousChapters,
+      missingNumbers,
+      glossaryInconsistencies,
+      headingMismatches,
+      paragraphMismatches,
+      chapters: pagedChapters,
+      pagination,
+    },
     issues,
     warnings,
   };

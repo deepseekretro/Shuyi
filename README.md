@@ -12,6 +12,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3
   - 左栏：书库分类（「上传的书籍」/「翻译过的书籍」）与数量、刷新、复制 `/library` 路径
   - 中栏：当前分类下的书籍列表（封面、标题、作者、翻译状态与进度），点击书籍展开 / 折叠章节目录，点击章节在右栏阅读
   - 右栏：中文阅读区与书籍详情，支持阅读历史后退 / 前进（按钮或 `Alt + ←/→`）、全屏阅读（按钮或 `F`，`Esc` 退出）、上一章 / 下一章（全屏时 `←/→`）、复制虚拟路径与打开原文
+  - 术语表 UI：阅读工具栏与书籍详情提供「术语表」入口（保存后显示条数），弹窗内可查看、添加、行内编辑、删除词条（原文术语 / 中文译名 / 备注 / 分类）并保存到 `translations/<bookId>/glossary.json`；支持空状态、加载 / 保存 / 错误反馈与重新加载，关闭后不打断阅读 / 目录 / 滚动位置
   - PDF 书籍书卡与目录提供「PDF」/「阅读版式译文 PDF」入口，打开内置 PDF 阅读器：原文 / 译文一键切换（有译文时默认显示译文）、上一页 / 下一页与页码跳转、适应宽度 / 放大 / 缩小、全屏（全屏时 `←/→` 翻页）、新窗口打开；Markdown 章节与目录仍可照常阅读
 - 阅读器支持中文字体切换（思源黑体 / 思源宋体 / 霞鹜文楷 / 系统默认）与字号调整（13–24px），偏好保存在浏览器 `localStorage`；阅读区与目录列表始终显示可见滚动条
 - 每本书的阅读进度记录：按书保存当前章节 / 章节内滚动位置（Markdown 章节）或当前页码 / 原文译文版本（PDF）与整书百分比，写入 `translations/<bookId>/reading-progress.json`；书卡、左栏阅读信息、目录与详情页显示进度，点击「阅读」/「继续阅读」自动回到上次位置，目录中标记上次读到的章节
@@ -21,6 +22,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3
 - 删除上传文件（前端或 `DELETE /api/uploads/[name]`、MCP `delete_upload`）时会同步清理对应的翻译记录与译文目录，不残留「正在翻译」的书籍
 - MCP 大规模 / 长文本支持：每本书共享术语表 `translations/<bookId>/glossary.json`（`get_glossary` / `update_glossary`）；列表接口与翻译任务支持 `offset` / `limit` 分页（`total` / `hasMore` / `nextOffset`）；`read_virtual_file` 支持 `offset` + `max_chars` 分块读取；超长章节可用 `save_translation_chapter_chunk` 分块保存，全部到齐后按与 `save_translation_chapter` 相同逻辑合并落盘；大文件上传可用 MCP 分块 / 断点续传 `begin_upload` → `upload_file_chunk` → `finish_upload`（`abort_upload` 放弃），避免单个超大 base64 JSON 请求
 - 单书导出（Markdown / JSON / ZIP）与整站备份（ZIP）：支持 HTTP 下载与 MCP `export_book` / `create_backup`，详见下方「导出与备份」
+- 译文内容质量校验：`verify_translation` 保留原有硬性检查与返回字段，额外对每章做覆盖率 / 中文字符占比（未翻译检测）、Markdown 标题 / 段落结构漂移、数字 / 百分比 / 年份一致性、术语表译名一致性与图片占位检查；内容问题默认仅作为 `warnings` 返回（不改变 `ok`），传 `strict: true` 时警告也会使 `ok: false`。返回 `quality` 汇总、`contentChecks`（支持 `offset` / `limit` 分页的每章统计）、`suspiciousChapters`、`missingNumbers`、`glossaryInconsistencies`
 - 健康检查：`GET /api/health`
 
 ## 上传接口
@@ -68,6 +70,7 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
 - `GET /api/reading-progress`：列出所有书籍的阅读进度
 - `GET / PUT / DELETE /api/books/[id]/reading-progress`：读取 / 保存 / 清除单本书的阅读进度（`kind` 为 `chapter` 或 `pdf`）
 - `GET /api/books/[id]/export?format=md|json|zip`：导出单本书（默认 `md`，支持 `HEAD`；返回附件下载与 UTF-8 文件名）
+- `GET / PUT /api/books/[id]/glossary`：读取 / 保存单本书的术语表（与 MCP `get_glossary` / `update_glossary` 共用同一套校验、`withBookLock` 锁与原子写入；`PUT` 支持 `entries`、`remove`、`replace`，无效 book id / 载荷返回 `400`，书籍不存在返回 `404`）
 - `GET /api/backup`：下载整站备份 ZIP（可选 `?includeUploads=1` 同时备份上传文件；支持 `HEAD`）
 
 ## 导出与备份
@@ -115,7 +118,7 @@ MCP 工具：
   - `get_glossary`：`bookId`；读取本书共享术语表 `/library/<bookId>/glossary.json`（`translations/<bookId>/glossary.json`，结构 `{ version, entries: [{ source, target, note?, category? }], updatedAt }`）
   - `update_glossary`：`bookId`，`entries`（`[{ source, target, note?, category?, remove? }]`）、可选 `remove`（待删除的 source 列表）、可选 `replace`（`true` 时整体替换）；`source` / `target` 去空白后不可为空，按 `source` 去重（不区分大小写），在 `withBookLock` 下原子写入，返回 `added`、`updated`、`removed`、`unchanged`、`count` 与完整 `entries`
   - `plan_translation`：`bookId`、可选 `parts`、可选 `prompt`；服务端生成待译计划：待译章节、每章字数 / 块数 / 图片数、共享术语表 `glossary`、并行分段建议（默认按约 6 万字分段）与 `dispatch`（提示调用方自动为每个分段并行派遣子 Agent，并遵循 / 更新术语表），远程 MCP 可直接调用
-  - `verify_translation`：`bookId`；服务端端到端验收：`status=done`、`pendingChapters`、`tocTranslationRequired`、书名 / 作者中文翻译、`pendingImages`、中文目录标题、PDF 块数（对照 `layout.json`）、图片占位缺失 / 顺序、`translated.pdf` 是否存在且非空、`README.md` / `toc.md`，返回 `{ ok, issues, warnings, ... }`，远程 MCP 可直接调用
+  - `verify_translation`：`bookId`，可选 `strict`（默认 `false`）、`offset` / `limit`（分页每章统计）；服务端端到端验收：硬性检查 `status=done`、`pendingChapters`、`tocTranslationRequired`、书名 / 作者中文翻译、`pendingImages`、中文目录标题、PDF 块数（对照 `layout.json`）、图片占位缺失、`translated.pdf` 是否存在且非空、`README.md` / `toc.md`；内容质量检查（默认仅 `warnings`，`strict: true` 时令 `ok: false`）：每章字符覆盖率、中文字符占比 / 未翻译检测、Markdown 标题 / 段落结构、缺失数字（统一全角 / 千分位 / 百分比 / 小数尾零，忽略单数字普通整数）、术语表译名缺失、图片占位顺序。返回原有字段以及 `quality`、`contentChecks`（含 `chapters` 与 `pagination`）、`suspiciousChapters`、`missingNumbers`、`glossaryInconsistencies`，远程 MCP 可直接调用
   - `get_pdf_chapter_blocks`：`bookId`、可选 `include_block_ids`；返回 PDF 每章对应的版式块数量（及可选 blockId 列表），供远程批量保存前校验段落数
   - `list_book_images`：`bookId`，列出插图文件名、URL、是否已翻译 / 跳过、`pendingImages` 与提示词；支持 `offset` / `limit` 分页（返回 `total`、`offset`、`limit`、`hasMore`、`nextOffset`）
   - `get_book_image`：`bookId`、`name`，直接返回图片内容（MCP image content）和提示词，要求多模态模型查看图片、翻译外文文字并重建图片（不使用 OCR）
@@ -138,7 +141,7 @@ MCP 工具：
 4. `read_virtual_file` 读取 `/library/<bookId>/source/NNNN.md`（长文件用 `offset` + `max_chars` 分块，直到 `nextOffset` 为 `null`），模型翻译后调用 `save_translation_chapter` 写回中文标题与译文；单章过长时改用 `save_translation_chapter_chunk`（`chunk_index` / `total_chunks` / 首块 `title`，可 `reset: true` 重来，分块未到齐不会计入已译），最后一块到齐后与 `save_translation_chapter` 同样落盘；PDF 可用 `get_pdf_chapter_blocks` 校验块数，或用 `save_pdf_page_translation` 按块保存。
 5. `update_translation_titles` 写入 `titleZh`、`authorZh` 与全部中文目录标题；`list_book_images` / `get_book_image` / `save_book_image` 处理插图（多模态模型直接看图重建，不使用 OCR）。
 6. 延迟重建模式下调用 `rebuild_translated_pdf` 统一生成 `translated.pdf`。
-7. `verify_translation` 验收：检查 `status=done`、`pendingChapters`、`tocTranslationRequired`、`pendingImages`、中文标题、PDF 块数、图片占位、`translated.pdf` 与 `README.md`/`toc.md`，返回 `{ ok, issues, warnings }`；`ok: true` 即完成。
+7. `verify_translation` 验收：硬性检查 `status=done`、`pendingChapters`、`tocTranslationRequired`、`pendingImages`、中文标题、PDF 块数、图片占位、`translated.pdf` 与 `README.md`/`toc.md`，并检查每章覆盖率 / 中文字符占比、结构、数字、术语表译名与图片顺序（内容问题在 `warnings` 与 `quality` / `contentChecks` 中给出，不改变 `ok`；需要全部通过时传 `strict: true`）。`ok: true` 即完成；用 `get_glossary` / `update_glossary` 或前端「术语表」补齐术语后重试。
 
 MCP 客户端配置示例（Streamable HTTP）：
 
