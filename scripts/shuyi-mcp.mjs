@@ -105,6 +105,9 @@ async function main() {
         title: book.title,
         titleZh: book.titleZh,
         titleZhTranslated: data.titleZhTranslated,
+        author: book.author,
+        authorZh: book.authorZh,
+        authorZhTranslated: data.authorZhTranslated,
         sourceType: book.sourceType ?? "epub",
         status: book.status,
         progress: book.progress,
@@ -281,7 +284,7 @@ async function main() {
     const [bookId, payloadArg] = rest;
     if (!bookId || !payloadArg) {
       throw new Error(
-        "Usage: titles <bookId> <jsonFile|jsonString>  (JSON: { titleZh?, titles?: [{ chapter, title }] })",
+        "Usage: titles <bookId> <jsonFile|jsonString>  (JSON: { titleZh?, authorZh?, titles?: [{ chapter, title }] })",
       );
     }
     const raw = payloadArg.trim().startsWith("{")
@@ -291,6 +294,7 @@ async function main() {
     const text = await callTool("update_translation_titles", {
       bookId,
       titleZh: payload.titleZh,
+      authorZh: payload.authorZh,
       titles: payload.titles ?? [],
     });
     console.log(text);

@@ -90,7 +90,7 @@ export const GET: APIRoute = async ({ params }) => {
   const svg = fallbackCoverSvg(
     book.id,
     book.titleZh || book.title,
-    book.author,
+    book.authorZh || book.author,
     book.sourceType === "pdf"
       ? "PDF · 中文译本"
       : book.sourceType === "mobi"

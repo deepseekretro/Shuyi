@@ -34,7 +34,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI，由�
 
 1. 上传 `.epub`、`.pdf` 或 `.mobi`（含 `.azw3`）后，包装器解析原文，按章节（PDF 按页 / 分块，MOBI 按 spine）拆分为 `translations/<uploadId>/source/NNNN.md`，写入 `book.json`，并发送 `book.translate_requested` Webhook（携带本批章节列表 `batchChapters`）。
 2. 上传（`POST /api/upload` 或 MCP `upload_file`）时会先同步完成预处理：解析 EPUB/PDF/MOBI、提取封面与全部插图、写出 `source/NNNN.md`、`book.json`、`toc.md`、`README.md`，完成后才返回；MCP `get_translation_job` 也会等待预处理结束。
-3. 大模型只需调用 `get_translation_job` 获取任务与 `prompt`（已包含整书翻译、图片占位保留、插图文字翻译重建、书名与目录标题翻译要求），通过 `read_virtual_file` 读取原文，翻译为简体中文后用 `save_translation_chapter` 写回 `chapters/NNNN.md`；保存时必须同时传入中文 `title`，并调用 `update_translation_titles` 更新中文书名 `titleZh` 与全部章节标题，确保 `toc.md` 与界面目录均为中文。
+3. 大模型只需调用 `get_translation_job` 获取任务与 `prompt`（已包含整书翻译、图片占位保留、插图文字翻译重建、书名、作者名与目录标题翻译要求），通过 `read_virtual_file` 读取原文，翻译为简体中文后用 `save_translation_chapter` 写回 `chapters/NNNN.md`；保存时必须同时传入中文 `title`，并调用 `update_translation_titles` 更新中文书名 `titleZh`、中文作者名 `authorZh` 与全部章节标题，确保 `toc.md`、`README.md` 与界面书名、作者、目录均为中文。
 4. 插图处理：逐张调用 `get_book_image` 把图片直接交给多模态模型查看（不要使用 OCR 工具），将图中外文文字翻译为简体中文并重建图片，再调用 `save_book_image` 提交 `image_base64` 或 `svg`；没有外文文字或已是中文的图片传 `mark_skipped: true`。`get_translation_job` 返回 `pendingImages`，全部处理完后为空。
 5. 每保存一章更新进度；当前批次完成后自动发送下一批 `book.translate_requested`；全部完成后发送 `book.translated`。
 
@@ -59,12 +59,12 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
   - `delete_upload`：按 `id` 删除上传文件
   - `list_virtual_files`：列出 `/library` 虚拟目录中的译书、原文与章节
   - `read_virtual_file`：读取虚拟目录中的原文或译文文件（Markdown / JSON）；读取 `/library/<bookId>/images/<name>` 时直接返回 MCP image content 与插图翻译提示词
-  - `get_translation_job`：`bookId`，返回 `ready`、`imageCount`、`imagesTranslated`、`imagesSkipped`、`pendingImages`、`imagePrompt`、可直接使用的翻译提示词 `prompt`（含整书翻译、图片占位保留 `![说明](../images/xxx.jpg)`、插图文字翻译重建、书名与目录翻译要求）、进度、待译章节、当前批次 `batch`、`batchChapters`，以及目录标题 `toc` 与 `tocTranslationRequired`
+  - `get_translation_job`：`bookId`，返回 `ready`、`imageCount`、`imagesTranslated`、`imagesSkipped`、`pendingImages`、`imagePrompt`、可直接使用的翻译提示词 `prompt`（含整书翻译、图片占位保留 `![说明](../images/xxx.jpg)`、插图文字翻译重建、书名、作者名与目录翻译要求）、进度、待译章节、当前批次 `batch`、`batchChapters`、作者翻译状态 `authorZhTranslated`，以及目录标题 `toc` 与 `tocTranslationRequired`
   - `list_book_images`：`bookId`，列出插图文件名、URL、是否已翻译 / 跳过、`pendingImages` 与提示词
   - `get_book_image`：`bookId`、`name`，直接返回图片内容（MCP image content）和提示词，要求多模态模型查看图片、翻译外文文字并重建图片（不使用 OCR）
   - `save_book_image`：`bookId`、`name`，提交重建后的 `image_base64`（PNG/JPEG/WebP/GIF）或完整 `svg`（服务端用 Noto Sans SC 渲染）；`mark_skipped: true` 标记无需翻译的图片；原图备份到 `images/original/`
   - `save_translation_chapter`：`bookId`、`chapter`（序号或章节 id）、`title`（简体中文章节标题，必填）、`content`（中文 Markdown）；保存译文并推进进度 / 触发下一批；原文中的图片占位若缺失会自动补回译文末尾
-  - `update_translation_titles`：`bookId`、可选 `titleZh`（中文书名）、可选 `titles`（`[{ chapter, title }]` 中文目录标题）；更新 `book.json` 并重新生成 `toc.md` / `README.md`
+  - `update_translation_titles`：`bookId`、可选 `titleZh`（中文书名）、可选 `authorZh`（中文作者名）、可选 `titles`（`[{ chapter, title }]` 中文目录标题）；更新 `book.json` 并重新生成 `toc.md` / `README.md`
 
 辅助脚本 `scripts/shuyi-mcp.mjs` 封装了常用 MCP 调用（供自动化 Agent 使用）：
 
@@ -97,7 +97,7 @@ MCP 客户端配置示例（Streamable HTTP）：
 翻译流程事件会向 `LIBREGET_NOTIFY_WEBHOOK` 发送 POST JSON，并附带 `x-signature: sha256=<HMAC-SHA256 hex>` 签名头（使用 `LIBREGET_WEBHOOK_SECRET` 对原始请求体签名）：
 
 - `book.translate_requested`：`bookId`、`uploadId`、`title`、`sourceType`、`totalChapters`、`translatedChapters`、`pendingCount`、`batch`、`batchChapters`（`index`、`id`、`title`、`sourcePath`）、`sourceDir`、`tocPath`、`mcpEndpoint`
-- `book.translated`：`bookId`、`uploadId`、`title`、`titleZh`、`author`、`sourceType`、`chapters`、`charCount`、`libraryPath`、`tocPath`、`mcpEndpoint`、`translationMode`
+- `book.translated`：`bookId`、`uploadId`、`title`、`titleZh`、`author`、`authorZh`、`sourceType`、`chapters`、`charCount`、`libraryPath`、`tocPath`、`mcpEndpoint`、`translationMode`
 - `book.failed`：`bookId`、`uploadId`、`title`、`sourceType`、`error`
 
 当前配置在 `.env` 中（已 gitignore）：

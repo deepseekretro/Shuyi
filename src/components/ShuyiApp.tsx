@@ -87,6 +87,7 @@ interface BookRecord {
   title: string;
   titleZh: string;
   author?: string;
+  authorZh?: string;
   sourceLang?: string;
   targetLang: string;
   status: "translating" | "done" | "error";
@@ -1361,6 +1362,86 @@ export default function ShuyiApp() {
             </p>
           </div>
 
+          {readerOpen && (readingBook || readingUpload) ? (
+            <div className="shrink-0 border-t border-border/60 bg-card/40 p-2.5">
+              {readingBook ? (
+                <div className="flex flex-col items-center gap-2 text-center">
+                  <img
+                    src={`/api/books/${readingBook.id}/cover`}
+                    alt={`${readingBook.titleZh} 封面`}
+                    className="aspect-[2/3] w-24 rounded-lg border border-border/70 bg-muted/40 object-cover shadow-sm"
+                  />
+                  <div className="w-full min-w-0 space-y-0.5">
+                    <p className="line-clamp-2 text-[11px] leading-snug font-semibold">
+                      {readingBook.titleZh}
+                    </p>
+                    <p className="line-clamp-2 text-[10px] leading-relaxed text-muted-foreground">
+                      {readingBook.title}
+                      {readingBook.authorZh || readingBook.author
+                        ? ` · ${readingBook.authorZh || readingBook.author}`
+                        : ""}
+                    </p>
+                    <div className="flex flex-wrap items-center justify-center gap-1 pt-0.5">
+                      {renderBookStatus(readingBook)}
+                      {readingBook.status === "translating" ? (
+                        <span className="text-[10px] text-muted-foreground">
+                          {readingBook.translatedDocuments}/
+                          {readingBook.totalDocuments || "?"} 章
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                  {readingBook.status === "error" ? (
+                    <div className="w-full space-y-1.5 rounded-lg border border-destructive/40 bg-destructive/10 px-2 py-1.5">
+                      <p className="text-[10px] text-destructive">
+                        {readingBook.message ?? "翻译失败"}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void startTranslation(readingBook.id)}
+                        className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-card px-2 text-[10px] font-medium text-foreground hover:bg-muted"
+                      >
+                        <Languages className="size-3" />
+                        重试翻译
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : readingUpload ? (
+                <div className="flex flex-col items-center gap-2 text-center">
+                  <div className="flex aspect-[2/3] w-20 items-center justify-center rounded-lg border border-border/70 bg-muted/40 text-muted-foreground">
+                    {fileIcon(readingUpload.name)}
+                  </div>
+                  <p className="line-clamp-2 w-full text-[10px] leading-snug font-medium break-all">
+                    {readingUpload.name}
+                  </p>
+                  {[".epub", ".pdf", ".mobi", ".azw3"].includes(
+                    readingUpload.extension.toLowerCase(),
+                  ) ? (
+                    translatingIds[readingUpload.id] ? (
+                      <span className="text-[10px] text-muted-foreground">
+                        正在启动翻译…
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void startTranslation(readingUpload.id)}
+                        className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 text-[10px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
+                      >
+                        <Languages className="size-3" />
+                        翻译为中文
+                      </button>
+                    )
+                  ) : (
+                    <p className="text-[10px] text-muted-foreground">
+                      非 EPUB / PDF / MOBI 文件
+                    </p>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           <div className="shrink-0 space-y-2 border-t border-border/60 bg-card/40 p-2.5">
             <HaloButton
               type="button"
@@ -1431,13 +1512,13 @@ export default function ShuyiApp() {
             {readerOpen ? (
               <>
                 <div className="min-w-0">
-                  <p className="truncate text-xs font-semibold">正在阅读</p>
+                  <p className="truncate text-xs font-semibold">书籍目录</p>
                   <p className="truncate text-[10px] text-muted-foreground">
                     {readingBook
                       ? `${readingBook.titleZh} · ${readingBook.chapters.length} 章`
                       : readingUpload
                         ? readingUpload.name
-                        : "本书封面与目录"}
+                        : "选择一本书开始阅读"}
                   </p>
                 </div>
                 <button
@@ -1536,7 +1617,7 @@ export default function ShuyiApp() {
                               {book.titleZh}
                             </p>
                             <p className="truncate text-[10px] text-muted-foreground">
-                              {book.author ?? book.title}
+                              {book.authorZh || book.author || book.title}
                             </p>
                             <div className="mt-auto flex items-center justify-between gap-1.5 pt-1.5">
                               {renderBookStatus(book)}
@@ -1675,111 +1756,38 @@ export default function ShuyiApp() {
             </div>
           ) : (
           <div className="vfs-scroll min-h-0 flex-1 overflow-y-auto">
-            {readingBook || readingUpload ? (
-              <div className="flex flex-col gap-4 p-4">
-                {readingBook ? (
-                  <>
-                    <div className="flex flex-col items-center gap-2.5 text-center">
-                      <img
-                        src={`/api/books/${readingBook.id}/cover`}
-                        alt={`${readingBook.titleZh} 封面`}
-                        className="aspect-[2/3] w-24 rounded-lg border border-border/70 bg-muted/40 object-cover shadow-sm"
-                      />
-                      <div className="min-w-0 space-y-1">
-                        <p className="text-sm leading-snug font-semibold">
-                          {readingBook.titleZh}
-                        </p>
-                        <p className="text-[11px] leading-relaxed text-muted-foreground">
-                          {readingBook.title}
-                          {readingBook.author ? ` · ${readingBook.author}` : ""}
-                        </p>
-                        <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
-                          {renderBookStatus(readingBook)}
-                          {readingBook.status === "translating" ? (
-                            <span className="text-[10px] text-muted-foreground">
-                              {readingBook.translatedDocuments}/
-                              {readingBook.totalDocuments || "?"} 章
-                            </span>
-                          ) : null}
-                        </div>
+            {readerOpen ? (
+              readingBook ? (
+                readingBook.chapters.length > 0 ? (
+                  <div className="p-3">
+                    <div className="rounded-xl border border-border/70 bg-card/60">
+                      <div className="flex items-center justify-between border-b border-border/60 px-3 py-2">
+                        <span className="text-[11px] font-semibold text-muted-foreground">
+                          目录
+                        </span>
+                        <span className="text-[10px] text-muted-foreground">
+                          {readingBook.chapters.length} 章
+                        </span>
                       </div>
+                      <div className="p-2">{renderBookToc(readingBook)}</div>
                     </div>
-                    {readingBook.status === "error" ? (
-                      <div className="space-y-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2">
-                        <p className="text-[11px] text-destructive">
-                          {readingBook.message ?? "翻译失败"}
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => void startTranslation(readingBook.id)}
-                          className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-card px-2 text-[11px] font-medium text-foreground hover:bg-muted"
-                        >
-                          <Languages className="size-3" />
-                          重试翻译
-                        </button>
-                      </div>
-                    ) : null}
-                    {readingBook.chapters.length > 0 ? (
-                      <div className="rounded-xl border border-border/70 bg-card/60">
-                        <div className="flex items-center justify-between border-b border-border/60 px-3 py-2">
-                          <span className="text-[11px] font-semibold text-muted-foreground">
-                            目录
-                          </span>
-                          <span className="text-[10px] text-muted-foreground">
-                            {readingBook.chapters.length} 章
-                          </span>
-                        </div>
-                        <div className="p-2">{renderBookToc(readingBook)}</div>
-                      </div>
-                    ) : (
-                      <p className="rounded-lg border border-border/70 bg-card/60 px-3 py-4 text-center text-[11px] text-muted-foreground">
-                        {readingBook.message ?? "正在准备目录…"}
-                      </p>
-                    )}
-                  </>
-                ) : readingUpload ? (
-                  <>
-                    <div className="flex flex-col items-center gap-3 text-center">
-                      <div className="flex aspect-[2/3] w-32 items-center justify-center rounded-xl border border-border/70 bg-muted/40 text-muted-foreground">
-                        {fileIcon(readingUpload.name)}
-                      </div>
-                      <div className="min-w-0 space-y-1">
-                        <p className="text-sm leading-snug font-semibold break-all">
-                          {readingUpload.name}
-                        </p>
-                        <p className="font-mono text-[10px] text-muted-foreground">
-                          {readingUpload.extension.replace(".", "").toUpperCase() || "FILE"} ·{" "}
-                          {formatBytes(readingUpload.size)}
-                        </p>
-                      </div>
-                    </div>
-                    {[".epub", ".pdf", ".mobi", ".azw3"].includes(
-                      readingUpload.extension.toLowerCase(),
-                    ) ? (
-                      <div className="flex justify-center">
-                        {translatingIds[readingUpload.id] ? (
-                          <span className="text-[11px] text-muted-foreground">
-                            正在启动翻译…
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => void startTranslation(readingUpload.id)}
-                            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
-                          >
-                            <Languages className="size-3.5" />
-                            翻译为中文
-                          </button>
-                        )}
-                      </div>
-                    ) : (
-                      <p className="text-center text-[11px] text-muted-foreground">
-                        非 EPUB / PDF / MOBI 文件，仅支持上传与 MCP 读取。
-                      </p>
-                    )}
-                  </>
-                ) : null}
-              </div>
+                  </div>
+                ) : (
+                  <p className="m-3 rounded-lg border border-border/70 bg-card/60 px-3 py-4 text-center text-[11px] text-muted-foreground">
+                    {readingBook.message ?? "正在准备目录…"}
+                  </p>
+                )
+              ) : readingUpload ? (
+                <div className="px-4 py-10 text-center text-xs text-muted-foreground">
+                  {readingUpload.id && bookById.get(readingUpload.id)
+                    ? "正在准备目录…"
+                    : "翻译完成后将在此显示目录"}
+                </div>
+              ) : (
+                <div className="px-4 py-10 text-center text-xs text-muted-foreground">
+                  在左栏底部查看书籍封面
+                </div>
+              )
             ) : libraryCategory === "translated" ? (
               books.length === 0 ? (
                 <div className="px-4 py-10 text-center text-xs text-muted-foreground">
@@ -1825,7 +1833,7 @@ export default function ShuyiApp() {
                             />
                           </div>
                           <p className="mt-0.5 truncate text-[10px] text-muted-foreground">
-                            {book.author ?? book.title}
+                            {book.authorZh || book.author || book.title}
                           </p>
                           <div className="mt-1 flex items-center gap-1.5">
                             {renderBookStatus(book)}
@@ -2253,7 +2261,9 @@ export default function ShuyiApp() {
                     {detailBook ? (
                       <p className="text-xs text-muted-foreground">
                         {detailBook.title}
-                        {detailBook.author ? ` · ${detailBook.author}` : ""}
+                        {detailBook.authorZh || detailBook.author
+                          ? ` · ${detailBook.authorZh || detailBook.author}`
+                          : ""}
                       </p>
                     ) : null}
                     {detailUpload ? (

@@ -50,6 +50,7 @@ export interface BookRecord {
   title: string;
   titleZh: string;
   author?: string;
+  authorZh?: string;
   sourceLang?: string;
   targetLang: string;
   status: BookStatus;
@@ -1226,20 +1227,38 @@ function pickBatch(book: BookRecord): number[] {
   return pendingChapterIndexes(book).slice(0, TRANSLATION_BATCH_SIZE);
 }
 
+function authorForDisplay(book: BookRecord): string | undefined {
+  const zh = (book.authorZh ?? "").trim();
+  if (zh) return zh;
+  const original = (book.author ?? "").trim();
+  return original || undefined;
+}
+
+function authorNeedsTranslation(book: BookRecord): boolean {
+  const original = (book.author ?? "").trim();
+  if (!original || hasChinese(original)) return false;
+  const zh = (book.authorZh ?? "").trim();
+  return !(zh && hasChinese(zh));
+}
+
 async function writeTocAndReadme(book: BookRecord): Promise<void> {
   const targetDir = bookDir(book.id);
   const tocLines = book.chapters.map(
     (chapter) =>
       `${chapter.index}. [${chapter.title}](chapters/${chapter.id}.md) · ${chapter.charCount.toLocaleString()} 字`,
   );
+  const displayAuthor = authorForDisplay(book);
+  const authorLine = book.authorZh
+    ? `${book.authorZh}${book.author && book.author !== book.authorZh ? `（${book.author}）` : ""}`
+    : (book.author ?? "未知");
   await fs.writeFile(
     path.join(targetDir, "toc.md"),
-    `# ${book.titleZh}\n\n> ${book.title}${book.author ? ` · ${book.author}` : ""}\n\n共 ${book.chapters.length} 个章节，约 ${book.chapters.reduce((sum, c) => sum + c.charCount, 0).toLocaleString()} 字。\n\n## 目录\n\n${tocLines.join("\n")}\n`,
+    `# ${book.titleZh}\n\n> ${book.title}${displayAuthor ? ` · ${displayAuthor}` : ""}\n\n共 ${book.chapters.length} 个章节，约 ${book.chapters.reduce((sum, c) => sum + c.charCount, 0).toLocaleString()} 字。\n\n## 目录\n\n${tocLines.join("\n")}\n`,
     "utf8",
   );
   await fs.writeFile(
     path.join(targetDir, "README.md"),
-    `# ${book.titleZh}\n\n- 原书名：${book.title}\n- 作者：${book.author ?? "未知"}\n- 原文语言：${book.sourceLang ?? "未知"}\n- 翻译语言：简体中文\n- 翻译方式：大模型经 MCP 翻译\n- 上传文件：${book.sourceName}\n- 上传 ID：${book.uploadId}\n- 章节数：${book.chapters.length}\n- 生成时间：${new Date().toISOString()}\n\n入口文件：\`目录.md\` 或 \`chapters/\` 目录。\n`,
+    `# ${book.titleZh}\n\n- 原书名：${book.title}\n- 作者：${authorLine}\n- 原文语言：${book.sourceLang ?? "未知"}\n- 翻译语言：简体中文\n- 翻译方式：大模型经 MCP 翻译\n- 上传文件：${book.sourceName}\n- 上传 ID：${book.uploadId}\n- 章节数：${book.chapters.length}\n- 生成时间：${new Date().toISOString()}\n\n入口文件：\`目录.md\` 或 \`chapters/\` 目录。\n`,
     "utf8",
   );
 }
@@ -1287,9 +1306,9 @@ function buildTranslationPrompt(
           "3. 翻译并重建插图文字：不要使用 OCR 工具。逐张调用 get_book_image（或 read_virtual_file 读取 /library/<bookId>/images/<name>）把图片直接交给多模态模型查看，识别图中所有外文文字并翻译为简体中文，重建图片时保持原图版式、配色、字体风格、图表结构、插画与装饰元素，只把外文文字替换为中文（数字、PART 01 等保留）。用图像编辑/生成工具重建后调用 save_book_image 提交 image_base64，或生成完整 SVG（使用 Noto Sans SC 字体）提交 svg；没有外文文字或已是中文的图片调用 save_book_image 并传 mark_skipped: true。直到 get_translation_job 的 pendingImages 为空。",
         ]
       : []),
-    `${imageCount > 0 ? "4" : "3"}. 翻译书籍名称与目录：调用 save_translation_chapter 时必须传入该章的简体中文标题 \`title\`；全书章节保存后调用 update_translation_titles，传入中文书名 \`titleZh\` 与全部章节中文标题 \`titles\`，确保 toc.md、README.md、界面书卡和目录全部为中文。`,
+    `${imageCount > 0 ? "4" : "3"}. 翻译书名、作者与目录：调用 save_translation_chapter 时必须传入该章的简体中文标题 \`title\`；全书章节保存后调用 update_translation_titles，传入中文书名 \`titleZh\`、中文作者名 \`authorZh\` 与全部章节中文标题 \`titles\`，确保 toc.md、README.md、界面书卡、作者和目录全部为中文（外文作者名请按通行译名翻译为简体中文）。`,
     `${imageCount > 0 ? "5" : "4"}. 通过 MCP 工具 save_translation_chapter 逐章保存译文；完成后调用 get_translation_job 检查 pendingChapters 为空、tocTranslationRequired 为 false${imageCount > 0 ? "、pendingImages 为空" : ""}。`,
-    `${imageCount > 0 ? "6" : "5"}. 书名原文：${book.title}${book.titleZh && book.titleZh !== book.title ? `；当前中文书名：${book.titleZh}` : ""}。`,
+    `${imageCount > 0 ? "6" : "5"}. 书名原文：${book.title}${book.titleZh && book.titleZh !== book.title ? `；当前中文书名：${book.titleZh}` : ""}${book.author ? `；作者原文：${book.author}${book.authorZh ? `；当前中文作者：${book.authorZh}` : ""}` : ""}。`,
   ];
   return lines.join("\n");
 }
@@ -1306,6 +1325,7 @@ function translationRequestPayload(
     title: book.title,
     titleZh: book.titleZh,
     author: book.author,
+    authorZh: book.authorZh,
     sourceType: book.sourceType ?? "epub",
     totalChapters: book.chapters.length,
     translatedChapters: book.chapters.filter((c) => c.status === "done").length,
@@ -1320,7 +1340,7 @@ function translationRequestPayload(
     localMcpEndpoint: "http://127.0.0.1:4321/api/mcp",
     tocTranslationRequired: true,
     instructions:
-      "Translate every chapter title and the book title into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh and all chapter titles so toc.md is fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (no OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout/style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text with mark_skipped: true.",
+      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (no OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout/style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text with mark_skipped: true.",
     prompt: buildTranslationPrompt(book, imageCount, pendingImageCount),
   };
 }
@@ -1435,6 +1455,7 @@ async function saveTranslationChapterUnlocked(
       title: book.title,
       titleZh: book.titleZh,
       author: book.author,
+      authorZh: book.authorZh,
       sourceType: book.sourceType ?? "epub",
       chapters: book.chapters.length,
       totalDocuments: book.totalDocuments,
@@ -1497,6 +1518,7 @@ export async function getTranslationJob(bookId: string): Promise<{
   ready: boolean;
   imageCount: number;
   titleZhTranslated: boolean;
+  authorZhTranslated: boolean;
   tocTranslationRequired: boolean;
   instructions: string;
   prompt: string;
@@ -1520,6 +1542,7 @@ export async function getTranslationJob(bookId: string): Promise<{
     titleTranslated: hasChinese(chapter.title),
   }));
   const titleZhTranslated = hasChinese(book.titleZh);
+  const authorZhTranslated = !authorNeedsTranslation(book);
   const images = await collectBookImages(book);
   const pendingImages = images
     .filter((image) => !image.translated && !image.skipped)
@@ -1537,9 +1560,13 @@ export async function getTranslationJob(bookId: string): Promise<{
     pendingImages,
     imagePrompt: imageTranslationPrompt(book, "<image-name>"),
     titleZhTranslated,
-    tocTranslationRequired: !titleZhTranslated || toc.some((item) => !item.titleTranslated),
+    authorZhTranslated,
+    tocTranslationRequired:
+      !titleZhTranslated ||
+      !authorZhTranslated ||
+      toc.some((item) => !item.titleTranslated),
     instructions:
-      "Translate every chapter title and the book title into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh and all chapter titles so toc.md is fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (do not use OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout and style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with save_book_image and mark_skipped: true.",
+      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (do not use OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout and style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with save_book_image and mark_skipped: true.",
     prompt: buildTranslationPrompt(book, images.length, pendingImages.length),
   };
 }
@@ -1808,6 +1835,7 @@ export async function saveBookImage(input: SaveBookImageInput): Promise<{
 export interface UpdateBookTitlesInput {
   bookId: string;
   titleZh?: string;
+  authorZh?: string;
   titles?: Array<{ chapter: number | string; title: string }>;
 }
 
@@ -1822,6 +1850,8 @@ export async function updateBookTitles(
 
     const titleZh = String(input.titleZh ?? "").trim();
     if (titleZh) book.titleZh = titleZh;
+    const authorZh = String(input.authorZh ?? "").trim();
+    if (authorZh) book.authorZh = authorZh;
 
     const titles = Array.isArray(input.titles) ? input.titles : [];
     let updated = 0;
@@ -1840,8 +1870,8 @@ export async function updateBookTitles(
       updated += 1;
     }
 
-    if (!titleZh && updated === 0) {
-      throw new Error("Provide 'titleZh' and/or 'titles' to update");
+    if (!titleZh && !authorZh && updated === 0) {
+      throw new Error("Provide 'titleZh', 'authorZh' and/or 'titles' to update");
     }
 
     book.updatedAt = new Date().toISOString();
