@@ -1376,9 +1376,12 @@ export default function ShuyiApp() {
                       {readingBook.titleZh}
                     </p>
                     <p className="line-clamp-2 text-[10px] leading-relaxed text-muted-foreground">
-                      {readingBook.title}
-                      {readingBook.authorZh || readingBook.author
-                        ? ` · ${readingBook.authorZh || readingBook.author}`
+                      原书名：{readingBook.title}
+                    </p>
+                    <p className="line-clamp-2 text-[10px] leading-relaxed text-muted-foreground">
+                      原作者：{readingBook.author ?? "未知"}
+                      {readingBook.authorZh && readingBook.authorZh !== readingBook.author
+                        ? `（${readingBook.authorZh}）`
                         : ""}
                     </p>
                     <div className="flex flex-wrap items-center justify-center gap-1 pt-0.5">
