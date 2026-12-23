@@ -4,7 +4,19 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { extractPdf, renderPdfCover } from "@/lib/pdf";
+import {
+  extractPdf,
+  renderPdfCover,
+  type PdfLayout,
+  type PdfLayoutChapterBlock,
+} from "@/lib/pdf";
+import {
+  buildTranslatedPdf,
+  emptyPdfTranslationStore,
+  flattenPdfTranslations,
+  resolveBlockTranslation,
+  type PdfTranslationStore,
+} from "@/lib/pdf-layout";
 import {
   isTranslatableExtension,
   listUploads,
@@ -60,6 +72,11 @@ export interface BookRecord {
   currentBatch?: number[];
   translatedImages?: string[];
   skippedImages?: string[];
+  pdfLayout?: boolean;
+  pdfPageCount?: number;
+  translatedPdfFile?: string;
+  translatedPdfUpdatedAt?: string;
+  pdfBuildError?: string;
   chapters: ChapterRecord[];
 }
 
@@ -85,12 +102,16 @@ export interface VfsEntry {
 }
 
 interface ExtractedBlock {
+  id?: string;
   text: string;
   kind: "heading" | "paragraph" | "image";
   level?: number;
   imageSrc?: string;
   imageAlt?: string;
   imageId?: string;
+  layoutBlockId?: string;
+  layoutPart?: number;
+  layoutParts?: number;
 }
 
 interface ExtractedImage {
@@ -121,6 +142,7 @@ interface ExtractedBook {
   sourceType: "epub" | "pdf";
   cover?: CoverImage;
   images?: ExtractedImage[];
+  layout?: PdfLayout;
 }
 
 const inFlight = new Map<string, Promise<BookRecord>>();
@@ -777,7 +799,12 @@ function pdfPageToDocuments(page: {
     return [
       {
         href: `page-${page.pageNumber}`,
-        blocks: page.blocks.map((block) => ({ ...block })),
+        blocks: page.blocks.map((block) => ({
+          ...block,
+          ...(block.id
+            ? { layoutBlockId: block.id, layoutPart: 0, layoutParts: 1 }
+            : {}),
+        })),
         pageNumber: page.pageNumber,
       },
     ];
@@ -812,6 +839,13 @@ function pdfPageToDocuments(page: {
         text,
         kind,
         level: kind === "heading" ? block.level : undefined,
+        ...(block.id
+          ? {
+              layoutBlockId: block.id,
+              layoutPart: i,
+              layoutParts: pieces.length,
+            }
+          : {}),
       });
       currentChars += text.length;
     }
@@ -841,6 +875,7 @@ async function extractPdfBook(filePath: string): Promise<ExtractedBook> {
     documents,
     sourceType: "pdf",
     cover,
+    layout: pdf.layout,
   };
 }
 
@@ -850,6 +885,235 @@ async function extractBook(upload: UploadRecord): Promise<ExtractedBook> {
   }
   const epub = await extractEpub(uploadFilePath(upload));
   return { ...epub, sourceType: "epub" };
+}
+
+/* ------------------------------------------------------------------ */
+/* PDF layout-preserving translation helpers                           */
+/* ------------------------------------------------------------------ */
+
+function pdfLayoutPath(bookId: string): string {
+  return path.join(bookDir(bookId), "layout.json");
+}
+
+function pdfTranslationsPath(bookId: string): string {
+  return path.join(bookDir(bookId), "pdf-translations.json");
+}
+
+function translatedPdfPath(bookId: string): string {
+  return path.join(bookDir(bookId), "translated.pdf");
+}
+
+async function readPdfLayout(bookId: string): Promise<PdfLayout | null> {
+  try {
+    const raw = await fs.readFile(pdfLayoutPath(bookId), "utf8");
+    const parsed = JSON.parse(raw) as PdfLayout;
+    if (!parsed || !Array.isArray(parsed.pages)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function readPdfTranslationStore(bookId: string): Promise<PdfTranslationStore> {
+  try {
+    const raw = await fs.readFile(pdfTranslationsPath(bookId), "utf8");
+    const parsed = JSON.parse(raw) as PdfTranslationStore;
+    if (parsed && parsed.blocks && typeof parsed.blocks === "object") {
+      return {
+        version: 1,
+        blocks: parsed.blocks,
+        ...(parsed.updatedAt ? { updatedAt: parsed.updatedAt } : {}),
+      };
+    }
+  } catch {
+    // Missing or corrupt store: start fresh.
+  }
+  return emptyPdfTranslationStore();
+}
+
+function joinTranslatedLines(lines: string[]): string {
+  let out = "";
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (!out) {
+      out = line;
+      continue;
+    }
+    if (/[\u3400-\u9fff]$/.test(out) && /^[\u3400-\u9fff]/.test(line)) {
+      out += line;
+    } else {
+      out += ` ${line}`;
+    }
+  }
+  return out;
+}
+
+/**
+ * Parse a translated Markdown chapter into heading/paragraph blocks in order,
+ * ignoring image placeholders (which are not drawn into the PDF layout).
+ */
+function parseTranslatedMarkdownBlocks(
+  markdown: string,
+): Array<{ kind: "heading" | "paragraph"; text: string }> {
+  const blocks: Array<{ kind: "heading" | "paragraph"; text: string }> = [];
+  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+  let paragraph: string[] = [];
+  const flush = () => {
+    const text = joinTranslatedLines(paragraph);
+    if (text) blocks.push({ kind: "paragraph", text });
+    paragraph = [];
+  };
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) {
+      flush();
+      continue;
+    }
+    if (/^!\[[^\]]*\]\([^)]+\)\s*$/.test(line)) {
+      flush();
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(.+)$/.exec(line);
+    if (heading) {
+      flush();
+      blocks.push({ kind: "heading", text: heading[2].trim() });
+      continue;
+    }
+    if (/^>\s*\[图片占位\]/.test(line)) {
+      flush();
+      continue;
+    }
+    paragraph.push(line);
+  }
+  flush();
+  return blocks;
+}
+
+function applyTranslatedBlocksToStore(
+  store: PdfTranslationStore,
+  entries: PdfLayoutChapterBlock[],
+  translatedBlocks: Array<{ text: string }>,
+): number {
+  if (entries.length === 0 || translatedBlocks.length === 0) return 0;
+  const texts: string[] = [];
+  if (entries.length === 1) {
+    texts.push(translatedBlocks.map((block) => block.text).join("\n"));
+  } else if (translatedBlocks.length === entries.length) {
+    for (const block of translatedBlocks) texts.push(block.text);
+  } else if (translatedBlocks.length > entries.length) {
+    for (let i = 0; i < entries.length - 1; i += 1) {
+      texts.push(translatedBlocks[i]?.text ?? "");
+    }
+    texts.push(
+      translatedBlocks
+        .slice(entries.length - 1)
+        .map((block) => block.text)
+        .join("\n"),
+    );
+  } else {
+    for (let i = 0; i < entries.length; i += 1) {
+      texts.push(translatedBlocks[i]?.text ?? "");
+    }
+  }
+
+  let updated = 0;
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    const text = texts[i]?.trim();
+    if (!text) continue;
+    const existing = store.blocks[entry.blockId] ?? {};
+    if (entry.parts > 1) {
+      const parts = { ...(existing.parts ?? {}) };
+      parts[String(entry.part)] = text;
+      store.blocks[entry.blockId] = { ...existing, parts };
+    } else {
+      store.blocks[entry.blockId] = { ...existing, text };
+    }
+    updated += 1;
+  }
+  return updated;
+}
+
+async function syncPdfTranslationsFromChapter(
+  book: BookRecord,
+  chapter: ChapterRecord,
+  markdown: string,
+): Promise<{ updated: number; store: PdfTranslationStore }> {
+  const layout = await readPdfLayout(book.id);
+  const store = await readPdfTranslationStore(book.id);
+  if (!layout) return { updated: 0, store };
+  const entries = layout.chapters?.[chapter.id] ?? [];
+  const blocks = parseTranslatedMarkdownBlocks(markdown);
+  const updated = applyTranslatedBlocksToStore(store, entries, blocks);
+  if (updated > 0) {
+    store.updatedAt = new Date().toISOString();
+    await writeJson(pdfTranslationsPath(book.id), store);
+  }
+  return { updated, store };
+}
+
+async function syncAllPdfTranslationsFromChapters(
+  book: BookRecord,
+): Promise<PdfTranslationStore> {
+  const layout = await readPdfLayout(book.id);
+  let store = await readPdfTranslationStore(book.id);
+  if (!layout) return store;
+  if (Object.keys(store.blocks).length > 0) return store;
+  for (const chapter of book.chapters) {
+    if (chapter.status !== "done") continue;
+    const markdown = await fs
+      .readFile(path.join(bookDir(book.id), chapter.file), "utf8")
+      .catch(() => "");
+    if (!markdown) continue;
+    const entries = layout.chapters?.[chapter.id] ?? [];
+    const blocks = parseTranslatedMarkdownBlocks(markdown);
+    applyTranslatedBlocksToStore(store, entries, blocks);
+  }
+  if (Object.keys(store.blocks).length > 0) {
+    store.updatedAt = new Date().toISOString();
+    await writeJson(pdfTranslationsPath(book.id), store);
+  }
+  return store;
+}
+
+async function rebuildTranslatedPdf(
+  book: BookRecord,
+  store: PdfTranslationStore,
+): Promise<{ ok: boolean; error?: string; warnings?: string[] }> {
+  if (book.sourceType !== "pdf") return { ok: true };
+  const layout = await readPdfLayout(book.id);
+  if (!layout) {
+    book.pdfBuildError = "缺少 PDF 版式数据（layout.json）";
+    return { ok: false, error: book.pdfBuildError };
+  }
+  const translations = flattenPdfTranslations(store);
+  if (Object.keys(translations).length === 0) {
+    await fs.rm(translatedPdfPath(book.id), { force: true }).catch(() => undefined);
+    delete book.translatedPdfFile;
+    delete book.translatedPdfUpdatedAt;
+    delete book.pdfBuildError;
+    return { ok: false, error: "尚无已保存的 PDF 译文" };
+  }
+  const upload = await resolveUpload(book.uploadId);
+  if (!upload) {
+    book.pdfBuildError = "找不到原始 PDF 上传文件";
+    return { ok: false, error: book.pdfBuildError };
+  }
+  const result = await buildTranslatedPdf({
+    originalPdfPath: uploadFilePath(upload),
+    layout,
+    translations,
+    outputPath: translatedPdfPath(book.id),
+  });
+  if (result.ok) {
+    book.translatedPdfFile = "translated.pdf";
+    book.translatedPdfUpdatedAt = new Date().toISOString();
+    delete book.pdfBuildError;
+  } else {
+    book.pdfBuildError = result.error ?? "生成版式译文 PDF 失败";
+  }
+  return { ok: result.ok, error: result.error, warnings: result.warnings };
 }
 
 /* ------------------------------------------------------------------ */
@@ -940,7 +1204,7 @@ async function writeTocAndReadme(book: BookRecord): Promise<void> {
   );
   await fs.writeFile(
     path.join(targetDir, "README.md"),
-    `# ${book.titleZh}\n\n- 原书名：${book.title}\n- 作者：${book.author ?? "未知"}\n- 原文语言：${book.sourceLang ?? "未知"}\n- 翻译语言：简体中文\n- 翻译方式：大模型经 MCP 翻译\n- 上传文件：${book.sourceName}\n- 上传 ID：${book.uploadId}\n- 章节数：${book.chapters.length}\n- 生成时间：${new Date().toISOString()}\n\n入口文件：\`目录.md\` 或 \`chapters/\` 目录。\n`,
+    `# ${book.titleZh}\n\n- 原书名：${book.title}\n- 作者：${book.author ?? "未知"}\n- 原文语言：${book.sourceLang ?? "未知"}\n- 翻译语言：简体中文\n- 翻译方式：大模型经 MCP 翻译\n- 上传文件：${book.sourceName}\n- 上传 ID：${book.uploadId}\n- 章节数：${book.chapters.length}\n${book.translatedPdfFile ? `- 版式译文 PDF：${book.translatedPdfFile}\n` : ""}${book.pdfLayout && book.pdfBuildError ? `- 版式 PDF 状态：生成失败（${book.pdfBuildError}）\n` : ""}- 生成时间：${new Date().toISOString()}\n\n入口文件：\`目录.md\` 或 \`chapters/\` 目录。\n`,
     "utf8",
   );
 }
@@ -979,19 +1243,41 @@ function buildTranslationPrompt(
     `- 原文路径：/library/${book.id}/source/{四位章节号}.md`,
     `- 译文保存路径：/library/${book.id}/chapters/{四位章节号}.md`,
     ...(imageCount > 0 ? [`- 插图路径：/library/${book.id}/images/{文件名}`] : []),
-    "",
-    "处理要求：",
-    "1. 逐章完整翻译为自然流畅的简体中文，不漏译、不概括、不添加原文没有的内容；保留 Markdown 标题、段落、列表、引用、表格等结构。",
-    "2. 保留图片占位：原文中的 `![说明](../images/xxx.jpg)` 行必须保留在译文中，可翻译说明文字，但图片路径 `../images/xxx.jpg` 不得修改、删除或编造；没有图片的章节不要新增图片。",
-    ...(imageCount > 0
+    ...(book.sourceType === "pdf"
       ? [
-          "3. 翻译并重建插图文字：不要使用 OCR 工具。逐张调用 get_book_image（或 read_virtual_file 读取 /library/<bookId>/images/<name>）把图片直接交给多模态模型查看，识别图中所有外文文字并翻译为简体中文，重建图片时保持原图版式、配色、字体风格、图表结构、插画与装饰元素，只把外文文字替换为中文（数字、PART 01 等保留）。用图像编辑/生成工具重建后调用 save_book_image 提交 image_base64，或生成完整 SVG（使用 Noto Sans SC 字体）提交 svg；没有外文文字或已是中文的图片调用 save_book_image 并传 mark_skipped: true。直到 get_translation_job 的 pendingImages 为空。",
+          `- 版式数据：/library/${book.id}/layout.json（PDF 文本块坐标，blockId 形如 p1-b0）`,
+          `- 版式译文 PDF：保存章节后自动生成 /library/${book.id}/translated.pdf（保留原页面、图片、图表与分页）`,
         ]
       : []),
-    `${imageCount > 0 ? "4" : "3"}. 翻译书籍名称与目录：调用 save_translation_chapter 时必须传入该章的简体中文标题 \`title\`；全书章节保存后调用 update_translation_titles，传入中文书名 \`titleZh\` 与全部章节中文标题 \`titles\`，确保 toc.md、README.md、界面书卡和目录全部为中文。`,
-    `${imageCount > 0 ? "5" : "4"}. 通过 MCP 工具 save_translation_chapter 逐章保存译文；完成后调用 get_translation_job 检查 pendingChapters 为空、tocTranslationRequired 为 false${imageCount > 0 ? "、pendingImages 为空" : ""}。`,
-    `${imageCount > 0 ? "6" : "5"}. 书名原文：${book.title}${book.titleZh && book.titleZh !== book.title ? `；当前中文书名：${book.titleZh}` : ""}。`,
+    "",
+    "处理要求：",
   ];
+  let step = 1;
+  lines.push(
+    `${step++}. 逐章完整翻译为自然流畅的简体中文，不漏译、不概括、不添加原文没有的内容；保留 Markdown 标题、段落、列表、引用、表格等结构。`,
+  );
+  lines.push(
+    `${step++}. 保留图片占位：原文中的 \`![说明](../images/xxx.jpg)\` 行必须保留在译文中，可翻译说明文字，但图片路径 \`../images/xxx.jpg\` 不得修改、删除或编造；没有图片的章节不要新增图片。`,
+  );
+  if (imageCount > 0) {
+    lines.push(
+      `${step++}. 翻译并重建插图文字：不要使用 OCR 工具。逐张调用 get_book_image（或 read_virtual_file 读取 /library/<bookId>/images/<name>）把图片直接交给多模态模型查看，识别图中所有外文文字并翻译为简体中文，重建图片时保持原图版式、配色、字体风格、图表结构、插画与装饰元素，只把外文文字替换为中文（数字、PART 01 等保留）。用图像编辑/生成工具重建后调用 save_book_image 提交 image_base64，或生成完整 SVG（使用 Noto Sans SC 字体）提交 svg；没有外文文字或已是中文的图片调用 save_book_image 并传 mark_skipped: true。直到 get_translation_job 的 pendingImages 为空。`,
+    );
+  }
+  if (book.sourceType === "pdf") {
+    lines.push(
+      `${step++}. PDF 版式回填：保持原文的段落/标题数量与顺序（不要把多个段落合并成一段，也不要把一段拆成多段），系统会按段落自动映射回原 PDF 文本块并重建 translated.pdf；如需逐块精确控制，可调用 save_pdf_page_translation 传入 { bookId, page?, blocks: [{ blockId, text }] }（blockId 见 get_translation_job 的 pdf.pages 或 /library/<bookId>/layout.json）。`,
+    );
+  }
+  lines.push(
+    `${step++}. 翻译书籍名称与目录：调用 save_translation_chapter 时必须传入该章的简体中文标题 \`title\`；全书章节保存后调用 update_translation_titles，传入中文书名 \`titleZh\` 与全部章节中文标题 \`titles\`，确保 toc.md、README.md、界面书卡和目录全部为中文。`,
+  );
+  lines.push(
+    `${step++}. 通过 MCP 工具 save_translation_chapter 逐章保存译文；完成后调用 get_translation_job 检查 pendingChapters 为空、tocTranslationRequired 为 false${imageCount > 0 ? "、pendingImages 为空" : ""}${book.sourceType === "pdf" ? "、translatedPdfFile 已生成" : ""}。`,
+  );
+  lines.push(
+    `${step++}. 书名原文：${book.title}${book.titleZh && book.titleZh !== book.title ? `；当前中文书名：${book.titleZh}` : ""}。`,
+  );
   return lines.join("\n");
 }
 
@@ -1008,6 +1294,10 @@ function translationRequestPayload(
     titleZh: book.titleZh,
     author: book.author,
     sourceType: book.sourceType ?? "epub",
+    pdfLayout: Boolean(book.pdfLayout),
+    pdfPageCount: book.pdfPageCount,
+    translatedPdfFile: book.translatedPdfFile,
+    pdfBuildError: book.pdfBuildError,
     totalChapters: book.chapters.length,
     translatedChapters: book.chapters.filter((c) => c.status === "done").length,
     pendingCount: pendingChapterIndexes(book).length,
@@ -1021,7 +1311,7 @@ function translationRequestPayload(
     localMcpEndpoint: "http://127.0.0.1:4321/api/mcp",
     tocTranslationRequired: true,
     instructions:
-      "Translate every chapter title and the book title into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh and all chapter titles so toc.md is fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (no OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout/style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text with mark_skipped: true.",
+      "Translate every chapter title and the book title into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh and all chapter titles so toc.md is fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (no OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout/style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text with mark_skipped: true. For PDF books, keep the original paragraph/heading count and order in each chapter so the wrapper can map translations back onto the original PDF layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from get_translation_job.pdf.pages or /library/<bookId>/layout.json.",
     prompt: buildTranslationPrompt(book, imageCount, pendingImageCount),
   };
 }
@@ -1123,6 +1413,22 @@ async function saveTranslationChapterUnlocked(
   const pending = pendingChapterIndexes(book);
   book.updatedAt = new Date().toISOString();
 
+  if (book.sourceType === "pdf") {
+    try {
+      const { updated, store } = await syncPdfTranslationsFromChapter(
+        book,
+        chapter,
+        finalContent,
+      );
+      if (updated > 0 || Object.keys(store.blocks).length > 0) {
+        await rebuildTranslatedPdf(book, store);
+      }
+    } catch (error) {
+      book.pdfBuildError = error instanceof Error ? error.message : String(error);
+      console.error("[pdf] rebuild translated pdf failed", error);
+    }
+  }
+
   if (pending.length === 0) {
     book.status = "done";
     book.progress = 100;
@@ -1142,6 +1448,9 @@ async function saveTranslationChapterUnlocked(
       charCount: book.chapters.reduce((sum, c) => sum + c.charCount, 0),
       libraryPath: `/library/${book.id}`,
       tocPath: `/library/${book.id}/toc.md`,
+      ...(book.translatedPdfFile
+        ? { translatedPdfPath: `/library/${book.id}/${book.translatedPdfFile}` }
+        : {}),
       mcpEndpoint: "/api/mcp",
       translationMode: "model",
     }).catch((error) => console.error("[webhook] book.translated", error));
@@ -1181,8 +1490,25 @@ async function saveTranslationChapterUnlocked(
   return { book, chapter, nextBatch };
 }
 
+export interface PdfJobPage {
+  page: number;
+  blocks: Array<{
+    blockId: string;
+    text: string;
+    translated: boolean;
+    translation?: string;
+  }>;
+}
+
 export async function getTranslationJob(bookId: string): Promise<{
   book: BookRecord;
+  pdf?: {
+    layout: boolean;
+    pageCount?: number;
+    translatedPdfFile?: string;
+    buildError?: string;
+    pages: PdfJobPage[];
+  };
   pendingChapters: number[];
   batch: number[];
   batchChapters: Array<{ index: number; id: string; title: string; sourcePath: string }>;
@@ -1225,8 +1551,44 @@ export async function getTranslationJob(bookId: string): Promise<{
   const pendingImages = images
     .filter((image) => !image.translated && !image.skipped)
     .map((image) => image.name);
+
+  let pdf:
+    | {
+        layout: boolean;
+        pageCount?: number;
+        translatedPdfFile?: string;
+        buildError?: string;
+        pages: PdfJobPage[];
+      }
+    | undefined;
+  if (book.sourceType === "pdf") {
+    const layout = await readPdfLayout(book.id);
+    const store = await readPdfTranslationStore(book.id);
+    pdf = {
+      layout: Boolean(layout),
+      pageCount: book.pdfPageCount ?? layout?.pageCount,
+      translatedPdfFile: book.translatedPdfFile,
+      buildError: book.pdfBuildError,
+      pages: layout
+        ? layout.pages.map((page) => ({
+            page: page.pageNumber,
+            blocks: page.blocks.map((block) => {
+              const resolved = resolveBlockTranslation(store.blocks[block.id]);
+              return {
+                blockId: block.id,
+                text: block.text,
+                translated: Boolean(resolved?.trim()),
+                ...(resolved?.trim() ? { translation: resolved } : {}),
+              };
+            }),
+          }))
+        : [],
+    };
+  }
+
   return {
     book,
+    ...(pdf ? { pdf } : {}),
     pendingChapters: pendingChapterIndexes(book),
     batch,
     batchChapters: batchChapterPayload(book, batch),
@@ -1240,7 +1602,7 @@ export async function getTranslationJob(bookId: string): Promise<{
     titleZhTranslated,
     tocTranslationRequired: !titleZhTranslated || toc.some((item) => !item.titleTranslated),
     instructions:
-      "Translate every chapter title and the book title into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh and all chapter titles so toc.md is fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (do not use OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout and style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with save_book_image and mark_skipped: true.",
+      "Translate every chapter title and the book title into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh and all chapter titles so toc.md is fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (do not use OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout and style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with save_book_image and mark_skipped: true. For PDF books, keep the original paragraph/heading count and order in each chapter so translations map back onto layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from pdf.pages or /library/<bookId>/layout.json.",
     prompt: buildTranslationPrompt(book, images.length, pendingImages.length),
   };
 }
@@ -1506,6 +1868,167 @@ export async function saveBookImage(input: SaveBookImageInput): Promise<{
   });
 }
 
+export interface SavePdfPageTranslationInput {
+  bookId: string;
+  page?: number | string;
+  blocks?: Array<{ blockId: string; text: string }> | Record<string, string>;
+  translations?: Record<string, string> | Array<{ blockId: string; text: string }>;
+  rebuild?: boolean;
+}
+
+function normalizePdfBlockInputs(
+  blocks: SavePdfPageTranslationInput["blocks"] | SavePdfPageTranslationInput["translations"],
+): Array<{ blockId: string; text: string }> {
+  if (!blocks) return [];
+  if (Array.isArray(blocks)) {
+    return blocks.map((entry) => ({
+      blockId: String(entry?.blockId ?? "").trim(),
+      text: String(entry?.text ?? ""),
+    }));
+  }
+  if (typeof blocks === "object") {
+    return Object.entries(blocks).map(([blockId, text]) => ({
+      blockId: String(blockId).trim(),
+      text: String(text ?? ""),
+    }));
+  }
+  return [];
+}
+
+export async function savePdfPageTranslation(
+  input: SavePdfPageTranslationInput,
+): Promise<{
+  book: BookRecord;
+  updated: number;
+  translatedPdfFile?: string;
+  pdfBuildError?: string;
+  warnings?: string[];
+}> {
+  const bookId = validateBookId(String(input.bookId || "").trim());
+  return withBookLock(bookId, async () => {
+    if (cancelledBookIds.has(bookId)) throw new Error("Book was deleted");
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+    if (book.sourceType !== "pdf") {
+      throw new Error("Book is not a PDF book");
+    }
+    const layout = await readPdfLayout(bookId);
+    if (!layout) {
+      throw new Error("缺少 PDF 版式数据（layout.json），请重新上传或重新解析该 PDF");
+    }
+    const store = await readPdfTranslationStore(bookId);
+    const items = [
+      ...normalizePdfBlockInputs(input.blocks),
+      ...normalizePdfBlockInputs(input.translations),
+    ].filter((item) => item.blockId);
+    if (items.length === 0) {
+      throw new Error("'blocks' is required: pass [{ blockId, text }] or { blockId: text }");
+    }
+
+    const known = new Set<string>();
+    for (const page of layout.pages) {
+      for (const block of page.blocks) known.add(block.id);
+    }
+    const rawPage = input.page === undefined || input.page === null || input.page === ""
+      ? null
+      : Number(input.page);
+    const pageFilter = Number.isFinite(rawPage) && (rawPage as number) > 0 ? (rawPage as number) : null;
+
+    const unknown: string[] = [];
+    const wrongPage: string[] = [];
+    for (const item of items) {
+      if (!known.has(item.blockId)) {
+        unknown.push(item.blockId);
+        continue;
+      }
+      if (pageFilter !== null && !item.blockId.startsWith(`p${pageFilter}-`)) {
+        wrongPage.push(item.blockId);
+      }
+    }
+    if (unknown.length > 0) {
+      throw new Error(
+        `Unknown PDF blockId: ${unknown.slice(0, 5).join(", ")}${unknown.length > 5 ? ` (+${unknown.length - 5})` : ""}`,
+      );
+    }
+    if (wrongPage.length > 0) {
+      throw new Error(
+        `blockId does not belong to page ${pageFilter}: ${wrongPage.slice(0, 5).join(", ")}`,
+      );
+    }
+
+    let updated = 0;
+    for (const item of items) {
+      const text = item.text.trim();
+      if (!text) {
+        if (store.blocks[item.blockId]) {
+          delete store.blocks[item.blockId];
+          updated += 1;
+        }
+        continue;
+      }
+      store.blocks[item.blockId] = { text };
+      updated += 1;
+    }
+    store.updatedAt = new Date().toISOString();
+    await writeJson(pdfTranslationsPath(bookId), store);
+
+    let warnings: string[] | undefined;
+    const hasTranslations = Object.keys(store.blocks).length > 0;
+    if (input.rebuild !== false) {
+      if (hasTranslations) {
+        try {
+          const result = await rebuildTranslatedPdf(book, store);
+          warnings = result.warnings;
+        } catch (error) {
+          book.pdfBuildError = error instanceof Error ? error.message : String(error);
+        }
+      } else {
+        // All translations were removed: drop the stale translated PDF.
+        try {
+          await fs.rm(translatedPdfPath(bookId), { force: true });
+        } catch {
+          // ignore
+        }
+        delete book.translatedPdfFile;
+        delete book.translatedPdfUpdatedAt;
+        delete book.pdfBuildError;
+        if (book.status === "done") {
+          const doneChapters = book.chapters.filter((chapter) => chapter.status === "done").length;
+          book.status = "translating";
+          book.translatedDocuments = doneChapters;
+          book.progress = book.totalDocuments > 0
+            ? Math.round((doneChapters / book.totalDocuments) * 100)
+            : 0;
+          book.message = "等待翻译";
+        }
+      }
+    }
+
+    // When every text block in the PDF has a translation, the layout-preserving
+    // translated PDF is complete even if chapters were saved via the structured
+    // block tool instead of save_translation_chapter.
+    const textBlocks = layout.pages.flatMap((page) => page.blocks);
+    const allBlocksTranslated =
+      textBlocks.length > 0 &&
+      textBlocks.every((block) => resolveBlockTranslation(store.blocks[block.id]).trim().length > 0);
+    if (allBlocksTranslated && hasTranslations && book.translatedPdfFile) {
+      book.status = "done";
+      book.progress = 100;
+      book.translatedDocuments = book.totalDocuments;
+      book.message = "翻译完成";
+    }
+    book.updatedAt = new Date().toISOString();
+    await writeJson(path.join(bookDir(bookId), "book.json"), book);
+    return {
+      book,
+      updated,
+      translatedPdfFile: book.translatedPdfFile,
+      pdfBuildError: book.pdfBuildError,
+      ...(warnings && warnings.length > 0 ? { warnings } : {}),
+    };
+  });
+}
+
 export interface UpdateBookTitlesInput {
   bookId: string;
   titleZh?: string;
@@ -1720,6 +2243,24 @@ export async function translateBook(
       });
     }
 
+    let pdfLayout: PdfLayout | undefined;
+    if (extracted.layout) {
+      const chapterMap: Record<string, PdfLayoutChapterBlock[]> = {};
+      for (let docIndex = 0; docIndex < extracted.documents.length; docIndex += 1) {
+        const doc = extracted.documents[docIndex];
+        const chapterId = String(docIndex + 1).padStart(4, "0");
+        chapterMap[chapterId] = doc.blocks
+          .filter((block) => block.kind !== "image" && block.layoutBlockId)
+          .map((block) => ({
+            blockId: block.layoutBlockId as string,
+            part: block.layoutPart ?? 0,
+            parts: block.layoutParts ?? 1,
+          }));
+      }
+      pdfLayout = { ...extracted.layout, chapters: chapterMap };
+      await writeJson(path.join(targetDir, "layout.json"), pdfLayout);
+    }
+
     assertNotCancelled();
     let coverFile: string | undefined;
     let coverMime: string | undefined;
@@ -1738,6 +2279,9 @@ export async function translateBook(
       sourceLang: extracted.language,
       coverFile,
       coverMime,
+      ...(pdfLayout
+        ? { pdfLayout: true, pdfPageCount: pdfLayout.pageCount }
+        : {}),
       status: "translating",
       progress: 0,
       message: autoDispatchBatches()
@@ -1828,6 +2372,10 @@ export async function listVfs(inputPath = VFS_ROOT): Promise<{
     } catch {
       imageNames = [];
     }
+    const hasPdfTranslations = await fs
+      .access(pdfTranslationsPath(bookId))
+      .then(() => true)
+      .catch(() => false);
     const entries: VfsEntry[] = [
       {
         name: "chapters",
@@ -1878,6 +2426,42 @@ export async function listVfs(inputPath = VFS_ROOT): Promise<{
         mime: "application/json; charset=utf-8",
         bookId,
       },
+      ...(book.pdfLayout
+        ? [
+            {
+              name: "layout.json",
+              displayName: "PDF 版式数据.json",
+              path: `${VFS_ROOT}/${bookId}/layout.json`,
+              type: "file" as const,
+              mime: "application/json; charset=utf-8",
+              bookId,
+            },
+          ]
+        : []),
+      ...(book.sourceType === "pdf" && hasPdfTranslations
+        ? [
+            {
+              name: "pdf-translations.json",
+              displayName: "PDF 译文块.json",
+              path: `${VFS_ROOT}/${bookId}/pdf-translations.json`,
+              type: "file" as const,
+              mime: "application/json; charset=utf-8",
+              bookId,
+            },
+          ]
+        : []),
+      ...(book.translatedPdfFile
+        ? [
+            {
+              name: book.translatedPdfFile,
+              displayName: "版式译文.pdf",
+              path: `${VFS_ROOT}/${bookId}/${book.translatedPdfFile}`,
+              type: "file" as const,
+              mime: "application/pdf",
+              bookId,
+            },
+          ]
+        : []),
     ];
     return { path: vfsPath, entries };
   }
@@ -1964,14 +2548,29 @@ export async function readVfsFile(inputPath: string): Promise<{
   const book = await readBookRecord(bookId);
   if (!book) throw new Error("Book not found");
 
-  if (segments.length === 2 && ["toc.md", "README.md", "book.json"].includes(segments[1])) {
+  if (
+    segments.length === 2 &&
+    ["toc.md", "README.md", "book.json", "layout.json", "pdf-translations.json"].includes(
+      segments[1],
+    )
+  ) {
     const fileName = segments[1];
     const content = await fs.readFile(path.join(bookDir(bookId), fileName), "utf8");
+    const displayNames: Record<string, string> = {
+      "toc.md": "目录.md",
+      "README.md": "简介.md",
+      "book.json": "book.json",
+      "layout.json": "PDF 版式数据.json",
+      "pdf-translations.json": "PDF 译文块.json",
+    };
     return {
       path: vfsPath,
       name: fileName,
-      displayName: fileName === "toc.md" ? "目录.md" : fileName === "README.md" ? "简介.md" : "book.json",
-      mime: fileName === "book.json" ? "application/json; charset=utf-8" : "text/markdown; charset=utf-8",
+      displayName: displayNames[fileName] ?? fileName,
+      mime:
+        fileName.endsWith(".json")
+          ? "application/json; charset=utf-8"
+          : "text/markdown; charset=utf-8",
       content,
       bookId,
     };

@@ -2,14 +2,69 @@ import fs from "node:fs/promises";
 import { createCanvas } from "@napi-rs/canvas";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
-export interface PdfBlock {
+export interface PdfLayoutLine {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  fontSize: number;
+}
+
+export interface PdfLayoutBlock {
+  id: string;
   text: string;
   kind: "heading" | "paragraph";
   level?: number;
+  align?: "left" | "center" | "right";
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  fontSize: number;
+  lines: PdfLayoutLine[];
+}
+
+export interface PdfLayoutPage {
+  pageNumber: number;
+  width: number;
+  height: number;
+  rotation: number;
+  blocks: PdfLayoutBlock[];
+}
+
+export interface PdfLayoutChapterBlock {
+  blockId: string;
+  part: number;
+  parts: number;
+}
+
+export interface PdfLayout {
+  version: 1;
+  pageCount: number;
+  pages: PdfLayoutPage[];
+  chapters?: Record<string, PdfLayoutChapterBlock[]>;
+}
+
+export interface PdfBlock {
+  id?: string;
+  text: string;
+  kind: "heading" | "paragraph";
+  level?: number;
+  align?: "left" | "center" | "right";
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  fontSize?: number;
+  lines?: PdfLayoutLine[];
 }
 
 export interface PdfPage {
   pageNumber: number;
+  width: number;
+  height: number;
+  rotation: number;
   blocks: PdfBlock[];
   charCount: number;
 }
@@ -19,6 +74,7 @@ export interface ExtractedPdf {
   author?: string;
   language?: string;
   pages: PdfPage[];
+  layout: PdfLayout;
   totalChars: number;
 }
 
@@ -74,34 +130,56 @@ function buildLines(items: RawTextItem[]): RawLine[] {
   const lines: RawLine[] = [];
   for (const group of groups) {
     const groupItems = group.items.sort((a, b) => a.x - b.x);
-    let text = "";
-    let lastEnd = 0;
-    let lastHeight = group.height;
+    // Split a visual row into separate segments when there is a large
+    // horizontal gap (e.g. two-column layouts) so columns are not merged.
+    const segments: RawTextItem[][] = [];
+    let segment: RawTextItem[] = [];
+    let segmentLastEnd = 0;
+    let segmentHeight = group.height;
     for (const item of groupItems) {
-      const gap = item.x - lastEnd;
       if (
-        text &&
-        gap > Math.max(1, lastHeight * 0.18) &&
-        !/\s$/.test(text) &&
-        !/^\s/.test(item.str)
+        segment.length > 0 &&
+        item.x - segmentLastEnd > Math.max(24, segmentHeight * 2.4)
       ) {
-        text += " ";
+        segments.push(segment);
+        segment = [];
       }
-      text += item.str;
-      lastEnd = item.x + item.width;
-      lastHeight = item.height;
+      segment.push(item);
+      segmentLastEnd = item.x + item.width;
+      segmentHeight = Math.max(segmentHeight, item.height);
     }
-    text = cleanText(text);
-    if (!text) continue;
-    const x = groupItems[0]?.x ?? 0;
-    const right = Math.max(...groupItems.map((item) => item.x + item.width));
-    lines.push({
-      text,
-      x,
-      y: group.y,
-      width: Math.max(0, right - x),
-      height: group.height,
-    });
+    if (segment.length > 0) segments.push(segment);
+
+    for (const segItems of segments) {
+      let text = "";
+      let lastEnd = 0;
+      let lastHeight = group.height;
+      for (const item of segItems) {
+        const gap = item.x - lastEnd;
+        if (
+          text &&
+          gap > Math.max(1, lastHeight * 0.18) &&
+          !/\s$/.test(text) &&
+          !/^\s/.test(item.str)
+        ) {
+          text += " ";
+        }
+        text += item.str;
+        lastEnd = item.x + item.width;
+        lastHeight = item.height;
+      }
+      text = cleanText(text);
+      if (!text) continue;
+      const x = segItems[0]?.x ?? 0;
+      const right = Math.max(...segItems.map((item) => item.x + item.width));
+      lines.push({
+        text,
+        x,
+        y: group.y,
+        width: Math.max(0, right - x),
+        height: group.height,
+      });
+    }
   }
   return lines;
 }
@@ -149,46 +227,150 @@ function joinParagraphLines(lines: RawLine[]): string {
   return out;
 }
 
-function blocksFromLines(lines: RawLine[], medianHeight: number): PdfBlock[] {
-  const blocks: PdfBlock[] = [];
-  const maxLineWidth = Math.max(1, ...lines.map((line) => line.width));
-  let paragraph: RawLine[] = [];
+function blockGeometry(
+  lines: RawLine[],
+  pageWidth: number,
+): Pick<PdfLayoutBlock, "x" | "y" | "width" | "height" | "fontSize" | "align" | "lines"> {
+  const x = Math.min(...lines.map((line) => line.x));
+  const right = Math.max(...lines.map((line) => line.x + line.width));
+  const top = Math.max(...lines.map((line) => line.y + line.height));
+  const bottom = Math.min(...lines.map((line) => line.y));
+  const width = Math.max(0, right - x);
+  const height = Math.max(0, top - bottom);
+  const fontSize = median(lines.map((line) => line.height));
+  const center = x + width / 2;
+  let align: "left" | "center" | "right" = "left";
+  if (pageWidth > 0 && width < pageWidth * 0.78 && Math.abs(center - pageWidth / 2) <= pageWidth * 0.06) {
+    align = "center";
+  } else if (pageWidth > 0 && x > pageWidth * 0.5 && right >= pageWidth * 0.86) {
+    align = "right";
+  }
+  return {
+    x,
+    y: bottom,
+    width,
+    height,
+    fontSize,
+    align,
+    lines: lines.map((line) => ({
+      text: line.text,
+      x: line.x,
+      y: line.y,
+      width: line.width,
+      height: line.height,
+      fontSize: line.height,
+    })),
+  };
+}
 
-  const flush = () => {
-    if (paragraph.length === 0) return;
-    const text = joinParagraphLines(paragraph).trim();
-    if (text) blocks.push({ text, kind: "paragraph" });
-    paragraph = [];
+function blocksFromLines(
+  lines: RawLine[],
+  medianHeight: number,
+  pageNumber: number,
+  pageWidth: number,
+): PdfBlock[] {
+  const blocks: PdfBlock[] = [];
+
+  const pushBlock = (
+    blockLines: RawLine[],
+    text: string,
+    kind: "heading" | "paragraph",
+    level?: number,
+  ) => {
+    if (!text) return;
+    const geometry = blockGeometry(blockLines, pageWidth);
+    blocks.push({
+      id: `p${pageNumber}-b${blocks.length}`,
+      text,
+      kind,
+      ...(level !== undefined ? { level } : {}),
+      ...geometry,
+    });
+  };
+
+  const processFlow = (flowLines: RawLine[]) => {
+    if (flowLines.length === 0) return;
+    const maxLineWidth = Math.max(1, ...flowLines.map((line) => line.width));
+    let paragraph: RawLine[] = [];
+    const flush = () => {
+      if (paragraph.length === 0) return;
+      const text = joinParagraphLines(paragraph).trim();
+      pushBlock(paragraph, text, "paragraph");
+      paragraph = [];
+    };
+
+    for (const line of flowLines) {
+      const level = headingLevel(line, medianHeight);
+      if (level !== null) {
+        flush();
+        pushBlock([line], line.text, "heading", level);
+        continue;
+      }
+
+      if (paragraph.length > 0) {
+        const prev = paragraph[paragraph.length - 1];
+        const gap = prev.y - line.y;
+        const lineHeight = Math.max(prev.height, line.height, medianHeight);
+        const prevEndsSentence = /[.!?。！？:：]["'”’)\]]?$/.test(prev.text);
+        const prevShort = prev.width < maxLineWidth * 0.72;
+        const startsList = /^(?:[•●▪◦*-]|\d+[.)]|[（(]?\d+[）)])\s+/.test(
+          line.text,
+        );
+        if (
+          gap > lineHeight * 1.75 ||
+          (prevEndsSentence && prevShort && gap > lineHeight * 1.25) ||
+          startsList
+        ) {
+          flush();
+        }
+      }
+      paragraph.push(line);
+    }
+    flush();
+  };
+
+  // Detect two-column bands: lines confined to the left or right half while
+  // there are vertically overlapping lines in both columns.
+  const mid = pageWidth / 2;
+  const columnOf = (line: RawLine): "left" | "right" | null => {
+    if (pageWidth <= 0) return null;
+    if (line.x + line.width <= mid + pageWidth * 0.02) return "left";
+    if (line.x >= mid - pageWidth * 0.02) return "right";
+    return null;
+  };
+
+  let flow: RawLine[] = [];
+  let band: RawLine[] = [];
+  const flushBand = () => {
+    if (band.length === 0) return;
+    const left = band.filter((line) => columnOf(line) === "left");
+    const right = band.filter((line) => columnOf(line) === "right");
+    const hasBothColumns =
+      left.length >= 2 &&
+      right.length >= 2 &&
+      Math.abs(left[0].y - right[0].y) < Math.max(80, medianHeight * 8);
+    if (hasBothColumns) {
+      processFlow(flow);
+      flow = [];
+      // Reading order: left column fully, then right column.
+      processFlow(left);
+      processFlow(right);
+    } else {
+      flow.push(...band);
+    }
+    band = [];
   };
 
   for (const line of lines) {
-    const level = headingLevel(line, medianHeight);
-    if (level !== null) {
-      flush();
-      blocks.push({ text: line.text, kind: "heading", level });
-      continue;
+    if (columnOf(line)) {
+      band.push(line);
+    } else {
+      flushBand();
+      flow.push(line);
     }
-
-    if (paragraph.length > 0) {
-      const prev = paragraph[paragraph.length - 1];
-      const gap = prev.y - line.y;
-      const lineHeight = Math.max(prev.height, line.height, medianHeight);
-      const prevEndsSentence = /[.!?。！？:：]["'”’)\]]?$/.test(prev.text);
-      const prevShort = prev.width < maxLineWidth * 0.72;
-      const startsList = /^(?:[•●▪◦*-]|\d+[.)]|[（(]?\d+[）)])\s+/.test(
-        line.text,
-      );
-      if (
-        gap > lineHeight * 1.75 ||
-        (prevEndsSentence && prevShort && gap > lineHeight * 1.25) ||
-        startsList
-      ) {
-        flush();
-      }
-    }
-    paragraph.push(line);
   }
-  flush();
+  flushBand();
+  processFlow(flow);
   return blocks;
 }
 
@@ -230,9 +412,19 @@ export async function extractPdf(filePath: string): Promise<ExtractedPdf> {
       return cleaned || undefined;
     };
 
-    const rawPages: Array<{ pageNumber: number; lines: RawLine[] }> = [];
+    const rawPages: Array<{
+      pageNumber: number;
+      width: number;
+      height: number;
+      rotation: number;
+      lines: RawLine[];
+    }> = [];
     for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber += 1) {
       const page = await doc.getPage(pageNumber);
+      const view = page.view;
+      const width = Math.abs(Number(view?.[2] ?? 0) - Number(view?.[0] ?? 0)) || 612;
+      const height = Math.abs(Number(view?.[3] ?? 0) - Number(view?.[1] ?? 0)) || 792;
+      const rotation = Number(page.rotate ?? 0) || 0;
       const textContent = await page.getTextContent();
       const items: RawTextItem[] = [];
       for (const raw of textContent.items) {
@@ -250,7 +442,7 @@ export async function extractPdf(filePath: string): Promise<ExtractedPdf> {
         items.push({ str, x, y, width, height });
       }
       const lines = buildLines(items);
-      if (lines.length > 0) rawPages.push({ pageNumber, lines });
+      rawPages.push({ pageNumber, width, height, rotation, lines });
       page.cleanup();
     }
 
@@ -283,7 +475,13 @@ export async function extractPdf(filePath: string): Promise<ExtractedPdf> {
         if (nearEdge && repeatedEdges.has(line.text.toLowerCase())) return false;
         return true;
       });
-      return { pageNumber: page.pageNumber, lines };
+      return {
+        pageNumber: page.pageNumber,
+        width: page.width,
+        height: page.height,
+        rotation: page.rotation,
+        lines,
+      };
     });
 
     const allHeights = cleanedPages.flatMap((page) =>
@@ -292,13 +490,45 @@ export async function extractPdf(filePath: string): Promise<ExtractedPdf> {
     const medianHeight = median(allHeights);
 
     const pages: PdfPage[] = [];
+    const layoutPages: PdfLayoutPage[] = [];
     let totalChars = 0;
     for (const page of cleanedPages) {
-      const blocks = blocksFromLines(page.lines, medianHeight);
-      if (blocks.length === 0) continue;
+      const blocks = blocksFromLines(
+        page.lines,
+        medianHeight,
+        page.pageNumber,
+        page.width,
+      );
       const charCount = blocks.reduce((sum, block) => sum + block.text.length, 0);
       totalChars += charCount;
-      pages.push({ pageNumber: page.pageNumber, blocks, charCount });
+      layoutPages.push({
+        pageNumber: page.pageNumber,
+        width: page.width,
+        height: page.height,
+        rotation: page.rotation,
+        blocks: blocks.map((block) => ({
+          id: block.id!,
+          text: block.text,
+          kind: block.kind,
+          ...(block.level !== undefined ? { level: block.level } : {}),
+          ...(block.align ? { align: block.align } : {}),
+          x: block.x ?? 0,
+          y: block.y ?? 0,
+          width: block.width ?? 0,
+          height: block.height ?? 0,
+          fontSize: block.fontSize ?? medianHeight,
+          lines: block.lines ?? [],
+        })),
+      });
+      if (blocks.length === 0) continue;
+      pages.push({
+        pageNumber: page.pageNumber,
+        width: page.width,
+        height: page.height,
+        rotation: page.rotation,
+        blocks,
+        charCount,
+      });
     }
 
     return {
@@ -306,6 +536,11 @@ export async function extractPdf(filePath: string): Promise<ExtractedPdf> {
       author: pickMeta("Author"),
       language: pickMeta("Language"),
       pages,
+      layout: {
+        version: 1,
+        pageCount: doc.numPages,
+        pages: layoutPages,
+      },
       totalChars,
     };
   } finally {

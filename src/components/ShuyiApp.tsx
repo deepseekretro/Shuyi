@@ -43,6 +43,10 @@ import {
   X,
 } from "lucide-react";
 
+import PdfReader, {
+  type PdfReaderHandle,
+  type PdfVariant,
+} from "@/components/PdfReader";
 import { CodeBlock } from "@/components/ui/code-block";
 import { HaloBadge } from "@/components/ui/halo-badge";
 import { HaloButton } from "@/components/ui/halo-button";
@@ -96,6 +100,12 @@ interface BookRecord {
   translatedDocuments: number;
   createdAt: string;
   updatedAt: string;
+  sourceType?: "epub" | "pdf";
+  pdfLayout?: boolean;
+  pdfPageCount?: number;
+  translatedPdfFile?: string;
+  translatedPdfUpdatedAt?: string;
+  pdfBuildError?: string;
   chapters: ChapterRecord[];
 }
 
@@ -122,8 +132,9 @@ interface VfsFile {
 }
 
 interface ReaderHistoryEntry {
-  kind: "dir" | "file";
+  kind: "dir" | "file" | "pdf";
   path: string;
+  variant?: PdfVariant;
 }
 
 type ReaderFontKey = "sans" | "serif" | "wenkai" | "system";
@@ -423,6 +434,11 @@ export default function ShuyiApp() {
   const [vfsLoading, setVfsLoading] = useState(false);
   const [vfsError, setVfsError] = useState<string | null>(null);
   const [activeFile, setActiveFile] = useState<VfsFile | null>(null);
+  const [activePdf, setActivePdf] = useState<{
+    bookId: string;
+    variant: PdfVariant;
+  } | null>(null);
+  const pdfReaderRef = useRef<PdfReaderHandle>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [copiedVfsPath, setCopiedVfsPath] = useState(false);
   const vfsPathRef = useRef("/library");
@@ -583,7 +599,14 @@ export default function ShuyiApp() {
 
   const pushHistory = useCallback((entry: ReaderHistoryEntry) => {
     const current = historyRef.current[historyIndexRef.current];
-    if (current && current.kind === entry.kind && current.path === entry.path) return;
+    if (
+      current &&
+      current.kind === entry.kind &&
+      current.path === entry.path &&
+      current.variant === entry.variant
+    ) {
+      return;
+    }
     const next = historyRef.current.slice(0, historyIndexRef.current + 1);
     next.push(entry);
     if (next.length > 120) next.splice(0, next.length - 120);
@@ -597,10 +620,21 @@ export default function ShuyiApp() {
     async (entry: ReaderHistoryEntry) => {
       if (entry.kind === "dir") {
         setActiveFile(null);
+        setActivePdf(null);
         await loadVfs(entry.path);
         return;
       }
+      if (entry.kind === "pdf") {
+        setReaderOpen(true);
+        setActiveFile(null);
+        const bookId = entry.path.split("/")[2] ?? "";
+        setActivePdf({ bookId, variant: entry.variant ?? "original" });
+        const bookDir = `/library/${bookId}`;
+        if (vfsPathRef.current !== bookDir) await loadVfs(bookDir);
+        return;
+      }
       setReaderOpen(true);
+      setActivePdf(null);
       const parent = entry.path.split("/").slice(0, -1).join("/") || "/library";
       await Promise.all([
         vfsPathRef.current === parent ? Promise.resolve() : loadVfs(parent),
@@ -641,6 +675,7 @@ export default function ShuyiApp() {
     async (bookId: string) => {
       setReaderOpen(true);
       setActiveFile(null);
+      setActivePdf(null);
       historyRef.current = [];
       historyIndexRef.current = -1;
       setHistoryIndex(-1);
@@ -854,6 +889,7 @@ export default function ShuyiApp() {
         await loadBookToc(bookId);
       } else {
         setActiveFile(null);
+        setActivePdf(null);
       }
     },
     [bookById, loadBookToc, uploads],
@@ -902,6 +938,23 @@ export default function ShuyiApp() {
       void visitReaderTarget({
         kind: "file",
         path: `/library/${book.id}/toc.md`,
+      });
+    },
+    [visitReaderTarget],
+  );
+
+  const openPdfReader = useCallback(
+    (book: BookRecord, variant?: PdfVariant) => {
+      const targetVariant: PdfVariant =
+        variant ?? (book.translatedPdfFile ? "translated" : "original");
+      setSelectedBookId(book.id);
+      setSelectedUploadId(null);
+      setExpandedBookId(book.id);
+      setReaderOpen(true);
+      void visitReaderTarget({
+        kind: "pdf",
+        path: `/library/${book.id}/pdf`,
+        variant: targetVariant,
       });
     },
     [visitReaderTarget],
@@ -975,7 +1028,10 @@ export default function ShuyiApp() {
     readerScrollRef.current?.scrollTo({ top: 0 });
   }, [activeFile?.path]);
 
-  const activeBook = activeFile ? (bookById.get(activeFile.bookId) ?? null) : null;
+  const activeReaderBookId = activeFile?.bookId ?? activePdf?.bookId ?? null;
+  const activeBook = activeReaderBookId
+    ? (bookById.get(activeReaderBookId) ?? null)
+    : null;
   const activeChapterIndex =
     activeFile?.chapterId && activeBook
       ? activeBook.chapters.findIndex((chapter) => chapter.id === activeFile.chapterId)
@@ -1050,12 +1106,14 @@ export default function ShuyiApp() {
       }
       if (readerFullscreen && event.key === "ArrowLeft" && !event.altKey) {
         event.preventDefault();
-        goToChapter(prevChapterRef.current);
+        if (activePdf) pdfReaderRef.current?.prevPage();
+        else goToChapter(prevChapterRef.current);
         return;
       }
       if (readerFullscreen && event.key === "ArrowRight" && !event.altKey) {
         event.preventDefault();
-        goToChapter(nextChapterRef.current);
+        if (activePdf) pdfReaderRef.current?.nextPage();
+        else goToChapter(nextChapterRef.current);
         return;
       }
       if (
@@ -1064,7 +1122,7 @@ export default function ShuyiApp() {
         !event.ctrlKey &&
         !event.altKey &&
         readerOpen &&
-        activeFile
+        (activeFile || activePdf)
       ) {
         event.preventDefault();
         if (readerFullscreen) exitReaderFullscreen();
@@ -1079,6 +1137,7 @@ export default function ShuyiApp() {
     readerOpen,
     readerFullscreen,
     activeFile,
+    activePdf,
     exitReaderFullscreen,
     enterReaderFullscreen,
     goToChapter,
@@ -1141,6 +1200,43 @@ export default function ShuyiApp() {
 
   const renderBookToc = (book: BookRecord) => (
     <div className="space-y-0.5">
+      {book.sourceType === "pdf" ? (
+        <div className="mb-1 space-y-0.5 border-b border-border/50 pb-1">
+          <button
+            type="button"
+            onClick={() => openPdfReader(book)}
+            className={cn(
+              "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] font-medium transition-colors hover:bg-muted",
+              activePdf?.bookId === book.id
+                ? "bg-emerald-100/70 text-emerald-900"
+                : "text-foreground",
+            )}
+          >
+            <FileText className="size-3 shrink-0 text-emerald-600" />
+            {book.translatedPdfFile ? "阅读版式译文 PDF" : "阅读原文 PDF"}
+            {book.pdfPageCount ? (
+              <span className="ml-auto font-mono text-[10px] text-muted-foreground">
+                {book.pdfPageCount} 页
+              </span>
+            ) : null}
+          </button>
+          {book.translatedPdfFile ? (
+            <button
+              type="button"
+              onClick={() => openPdfReader(book, "original")}
+              className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] text-sky-800 transition-colors hover:bg-sky-50"
+            >
+              <FileText className="size-3 shrink-0 text-sky-600" />
+              阅读原文 PDF
+            </button>
+          ) : null}
+          {book.pdfBuildError ? (
+            <p className="px-2 py-0.5 text-[10px] leading-snug text-amber-700">
+              译文 PDF 生成失败：{book.pdfBuildError}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
       <button
         type="button"
         onClick={() => openBookTocFile(book)}
@@ -1513,14 +1609,28 @@ export default function ShuyiApp() {
                             <div className="mt-auto flex items-center justify-between gap-1.5 pt-1.5">
                               {renderBookStatus(book)}
                               {book.status === "done" ? (
-                                <button
-                                  type="button"
-                                  onClick={() => void openBook(book.id)}
-                                  className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
-                                >
-                                  <BookOpen className="size-3" />
-                                  阅读
-                                </button>
+                                <div className="flex shrink-0 items-center gap-1">
+                                  {book.sourceType === "pdf" ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => openPdfReader(book)}
+                                      title="阅读版式 PDF"
+                                      aria-label={`阅读 ${book.titleZh} PDF`}
+                                      className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2 text-[11px] font-medium text-sky-700 transition-colors hover:bg-sky-100"
+                                    >
+                                      <FileText className="size-3" />
+                                      PDF
+                                    </button>
+                                  ) : null}
+                                  <button
+                                    type="button"
+                                    onClick={() => void openBook(book.id)}
+                                    className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
+                                  >
+                                    <BookOpen className="size-3" />
+                                    阅读
+                                  </button>
+                                </div>
                               ) : book.status === "error" ? (
                                 <button
                                   type="button"
@@ -1604,14 +1714,28 @@ export default function ShuyiApp() {
                               </span>
                             )}
                             {book?.status === "done" ? (
-                              <button
-                                type="button"
-                                onClick={() => void openBook(upload.id)}
-                                className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
-                              >
-                                <BookOpen className="size-3" />
-                                阅读
-                              </button>
+                              <div className="flex shrink-0 items-center gap-1">
+                                {book.sourceType === "pdf" ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => openPdfReader(book)}
+                                    title="阅读版式 PDF"
+                                    aria-label={`阅读 ${book.titleZh} PDF`}
+                                    className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2 text-[11px] font-medium text-sky-700 transition-colors hover:bg-sky-100"
+                                  >
+                                    <FileText className="size-3" />
+                                    PDF
+                                  </button>
+                                ) : null}
+                                <button
+                                  type="button"
+                                  onClick={() => void openBook(upload.id)}
+                                  className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
+                                >
+                                  <BookOpen className="size-3" />
+                                  阅读
+                                </button>
+                              </div>
                             ) : book?.status === "error" ? (
                               <button
                                 type="button"
@@ -1906,20 +2030,24 @@ export default function ShuyiApp() {
                 <p className="truncate text-xs font-semibold">
                   {activeFile
                     ? (activeFile.chapterTitle ?? activeFile.displayName)
-                    : detailBook
-                      ? detailBook.titleZh
-                      : detailUpload
-                        ? detailUpload.name
-                        : "阅读区"}
+                    : activePdf
+                      ? (activeBook?.titleZh ?? activeBook?.title ?? "PDF 阅读器")
+                      : detailBook
+                        ? detailBook.titleZh
+                        : detailUpload
+                          ? detailUpload.name
+                          : "阅读区"}
                 </p>
                 <p className="truncate font-mono text-[10px] text-muted-foreground">
                   {activeFile
                     ? activeFile.path
-                    : detailBook
-                      ? `/library/${detailBook.id}`
-                      : detailUpload
-                        ? detailUpload.id
-                        : "选择中间栏的书籍开始阅读"}
+                    : activePdf
+                      ? `/library/${activePdf.bookId}/pdf`
+                      : detailBook
+                        ? `/library/${detailBook.id}`
+                        : detailUpload
+                          ? detailUpload.id
+                          : "选择中间栏的书籍开始阅读"}
                   {activeFile && activeChapterIndex >= 0
                     ? ` · 第 ${activeChapterIndex + 1}/${activeBook?.chapters.length ?? 0} 章`
                     : ""}
@@ -2024,7 +2152,7 @@ export default function ShuyiApp() {
                   </a>
                 </>
               ) : null}
-              {activeFile || readerFullscreen ? (
+              {activeFile || activePdf || readerFullscreen ? (
                 <button
                   type="button"
                   onClick={toggleReaderFullscreen}
@@ -2051,11 +2179,31 @@ export default function ShuyiApp() {
               </span>
               <span>·</span>
               <span>
-                全屏阅读中 · Esc 退出 · ← → 切换章节 · Alt + ← → 后退/前进
+                全屏阅读中 · Esc 退出 · ← →{" "}
+                {activePdf ? "翻页" : "切换章节"} · Alt + ← → 后退/前进
               </span>
             </div>
           ) : null}
-          {fileLoading ? (
+          {activePdf ? (
+            <PdfReader
+              key={`${activePdf.bookId}-${activePdf.variant}-${historyIndex}`}
+              ref={pdfReaderRef}
+              bookId={activePdf.bookId}
+              title={activeBook?.titleZh ?? activeBook?.title}
+              hasTranslated={Boolean(activeBook?.translatedPdfFile)}
+              translatedUpdatedAt={activeBook?.translatedPdfUpdatedAt}
+              pdfBuildError={activeBook?.pdfBuildError}
+              initialVariant={activePdf.variant}
+              fullscreen={readerFullscreen}
+              onVariantChange={(nextVariant) =>
+                void visitReaderTarget({
+                  kind: "pdf",
+                  path: `/library/${activePdf.bookId}/pdf`,
+                  variant: nextVariant,
+                })
+              }
+            />
+          ) : fileLoading ? (
             <div className="flex min-h-[320px] flex-1 flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
               <Loader2 className="size-5 animate-spin" />
               正在打开文件…
@@ -2520,6 +2668,7 @@ export default function ShuyiApp() {
                 "get_book_image",
                 "save_book_image",
                 "save_translation_chapter",
+                "save_pdf_page_translation",
                 "update_translation_titles",
               ].map((tool) => (
                 <HaloBadge key={tool} variant="outline">
