@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { TRANSLATIONS_DIR } from "@/lib/translations";
 import { mimeForName, UPLOADS_DIR } from "@/lib/uploads";
+import { MCP_UPLOADS_DIR_NAME } from "@/lib/upload-sessions";
 import { ZipWriter } from "@/lib/zip";
 import {
   createTempArchiveDir,
@@ -86,7 +87,9 @@ export async function summarizeBackupSources(
   const uploadsDir = options.uploadsDir ?? UPLOADS_DIR;
   const translationFiles = await walkRegularFiles(translationsDir, { skipTransient: true });
   const books = countBooksFromFiles(translationFiles);
-  const uploadFiles = await walkRegularFiles(uploadsDir, { skipTransient: true });
+  const uploadFiles = (await walkRegularFiles(uploadsDir, { skipTransient: true })).filter(
+    (file) => !file.relative.split("/").includes(MCP_UPLOADS_DIR_NAME),
+  );
   const uploads = uploadFiles.filter((file) =>
     /^[a-f0-9]{12}__/i.test(path.posix.basename(file.relative)),
   ).length;
@@ -144,7 +147,9 @@ export async function createBackupArchive(
     }
 
     if (includeUploads) {
-      const uploadFiles = await walkRegularFiles(uploadsDir, { skipTransient: true });
+      const uploadFiles = (await walkRegularFiles(uploadsDir, { skipTransient: true })).filter(
+        (file) => !file.relative.split("/").includes(MCP_UPLOADS_DIR_NAME),
+      );
       const addedUploadFiles: ArchivedFileInfo[] = [];
       for (const file of uploadFiles) {
         const added = await writer.addFile(`uploads/${file.relative}`, file.absolute, {

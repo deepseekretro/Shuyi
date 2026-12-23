@@ -4,6 +4,7 @@ import {
   IMAGE_MIME_TYPES,
   deleteUpload,
   extractUploadText,
+  formatUploadLimit,
   isTranslatableExtension,
   listUploads,
   resolveUpload,
@@ -11,6 +12,16 @@ import {
   uploadFilePath,
   type UploadRecord,
 } from "@/lib/uploads";
+import {
+  MAX_CHUNK_BYTES,
+  MAX_UPLOAD_CHUNKS,
+  RECOMMENDED_CHUNK_BYTES,
+  abortUploadSession,
+  beginUploadSession,
+  decodeUploadChunkPayload,
+  finishUploadSession,
+  uploadSessionChunk,
+} from "@/lib/upload-sessions";
 import {
   deleteBook,
   getBookGlossary,
@@ -57,7 +68,7 @@ const TOOLS = [
   {
     name: "upload_file",
     description:
-      "Upload a file into the Shuyi workspace. Provide UTF-8 text via 'content', or binary content via 'content_base64'. EPUB, PDF and MOBI books are preprocessed synchronously into translation chapters. Returns metadata and an upload id that can be read with get_upload.",
+      "Upload a small file into the Shuyi workspace in a single request. Provide UTF-8 text via 'content', or binary content via 'content_base64'. For large files (e.g. large EPUB/PDF/MOBI up to the upload limit), avoid one huge JSON payload and use the chunked workflow begin_upload -> upload_file_chunk -> finish_upload instead. EPUB, PDF and MOBI books are preprocessed synchronously into translation chapters. Returns metadata and an upload id that can be read with get_upload.",
     inputSchema: {
       type: "object",
       properties: {
@@ -80,6 +91,103 @@ const TOOLS = [
         },
       },
       required: ["filename"],
+    },
+  },
+  {
+    name: "begin_upload",
+    description: `Start a chunked/resumable upload session for a large file so no single MCP request contains the whole file. Provide filename and total_chunks (integer 1..${MAX_UPLOAD_CHUNKS}; the file size limit is ${formatUploadLimit()}); optional mime_type and size_bytes. Then send every 0-based chunk_index with upload_file_chunk (each raw chunk <= ${formatUploadLimit(MAX_CHUNK_BYTES)}, ${formatUploadLimit(RECOMMENDED_CHUNK_BYTES)} recommended; chunks may arrive in any order and retries overwrite the same chunk) and finalize with finish_upload. Incomplete sessions are hidden from list_uploads, stored under UPLOADS_DIR/.mcp-uploads/<uploadId>/, and cleaned up on finish/abort or after 24h of inactivity. Returns uploadId, filename, totalChunks, maxChunkBytes, recommendedChunkBytes, maxUploadBytes, receivedChunks: 0, nextChunkIndex: 0 and receivedBytes: 0.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        filename: {
+          type: "string",
+          description: "Original file name including extension, e.g. book.epub or report.pdf",
+        },
+        total_chunks: {
+          type: "integer",
+          description: `Total number of chunks that will be uploaded (integer 1..${MAX_UPLOAD_CHUNKS}).`,
+        },
+        mime_type: {
+          type: "string",
+          description: "Optional MIME type override.",
+        },
+        size_bytes: {
+          type: "integer",
+          description: `Optional total file size in bytes; rejected early if it exceeds ${formatUploadLimit()}.`,
+        },
+      },
+      required: ["filename", "total_chunks"],
+    },
+  },
+  {
+    name: "upload_file_chunk",
+    description: `Upload one chunk of a chunked upload session started by begin_upload. Provide uploadId, chunk_index (0-based), and either content_base64 (standard base64 of THIS chunk's raw bytes, encoded separately per chunk; data URL prefix allowed) or content (UTF-8 text chunk). Raw chunk size limit is ${formatUploadLimit(MAX_CHUNK_BYTES)} (recommended <= ${formatUploadLimit(RECOMMENDED_CHUNK_BYTES)}). Chunks may arrive in any order; resending the same chunk_index overwrites it (idempotent retry); if total_chunks is provided it must match begin_upload. This tool does not finalize the upload: call finish_upload once completed/allChunksReceived is true. Returns uploadId, chunkIndex, totalChunks, receivedChunks, receivedChunkIndexes, nextChunkIndex (first missing index, null when all received), receivedBytes, allChunksReceived and completed.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        uploadId: {
+          type: "string",
+          description: "Session id returned by begin_upload.",
+        },
+        chunk_index: {
+          type: "integer",
+          description: "0-based index of this chunk (0 .. total_chunks - 1).",
+        },
+        total_chunks: {
+          type: "integer",
+          description: "Optional consistency check; must match the total_chunks given to begin_upload.",
+        },
+        content_base64: {
+          type: "string",
+          description:
+            "Base64 of this chunk's raw bytes (encode each chunk separately, not a slice of a full-file base64 string).",
+        },
+        content: {
+          type: "string",
+          description:
+            "UTF-8 text chunk. Use for text-like files (split on UTF-8 character boundaries); chunks are concatenated in index order.",
+        },
+      },
+      required: ["uploadId", "chunk_index"],
+    },
+  },
+  {
+    name: "finish_upload",
+    description: `Assemble all received chunks of an upload session in index order, save the final file into uploads, delete the session and preprocess EPUB/PDF/MOBI books exactly like upload_file (calls translateBook). Every chunk 0..total_chunks-1 is required; missing chunks return an error and keep the session resumable. By default waits for book preprocessing and returns translation metadata (ready, chapters, tocPath) like upload_file; pass wait_for_processing: false (or async: true) to return immediately with translation.processing: true, translation.bookPath and bookId, then poll GET /api/books/<bookId> (book.preprocess stage/label/progress and book.status/message) or call get_translation_job (waits for preprocessing and exposes errors via book.preprocess/book.status). Returns the same metadata as upload_file: ok, file (with url), mcp_endpoint, translation.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        uploadId: {
+          type: "string",
+          description: "Session id returned by begin_upload.",
+        },
+        wait_for_processing: {
+          type: "boolean",
+          description:
+            "Wait for EPUB/PDF/MOBI preprocessing before returning (default true, same as upload_file). Set false to return immediately with processing: true.",
+        },
+        async: {
+          type: "boolean",
+          description:
+            "Alias for wait_for_processing: false. If true, return immediately and preprocess in the background.",
+        },
+      },
+      required: ["uploadId"],
+    },
+  },
+  {
+    name: "abort_upload",
+    description:
+      "Abort and delete an incomplete chunked upload session started by begin_upload, releasing its temporary chunk files. Use this to reset/abandon a failed upload; finalized files are removed with delete_upload instead.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        uploadId: {
+          type: "string",
+          description: "Session id returned by begin_upload.",
+        },
+      },
+      required: ["uploadId"],
     },
   },
   {
@@ -686,6 +794,16 @@ function toInteger(value: unknown): number | undefined {
   return undefined;
 }
 
+/** Strict integer parsing (rejects decimals / non-numeric strings). */
+function toExactInteger(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isInteger(value)) return value;
+  if (typeof value === "string" && /^-?\d+$/.test(value.trim())) {
+    const numeric = Number(value.trim());
+    if (Number.isSafeInteger(numeric)) return numeric;
+  }
+  return undefined;
+}
+
 function parsePaging(
   args: Record<string, unknown>,
   offsetKey = "offset",
@@ -763,6 +881,65 @@ function bookImageContent(image: {
   };
 }
 
+type ToolTranslationSummary = {
+  ready: boolean;
+  processing?: boolean;
+  bookPath: string;
+  chapters?: number;
+  tocPath?: string;
+  message: string;
+  error?: string;
+};
+
+/**
+ * Preprocess an uploaded EPUB/PDF/MOBI book the same way for upload_file and
+ * finish_upload. waitForProcessing=true keeps upload_file's synchronous
+ * behavior (errors returned in translation.error); false starts translateBook
+ * in the background like POST /api/upload and returns processing: true.
+ */
+async function prepareUploadedBook(
+  record: UploadRecord,
+  options: { waitForProcessing: boolean },
+): Promise<ToolTranslationSummary | undefined> {
+  if (!isTranslatableExtension(record.extension)) return undefined;
+  if (!options.waitForProcessing) {
+    void translateBook(record.id).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/deleted/i.test(message)) {
+        console.error("[mcp] preprocess failed", record.id, error);
+      }
+    });
+    return {
+      ready: false,
+      processing: true,
+      bookPath: `/library/${record.id}`,
+      message:
+        "File uploaded; book preprocessing is running in the background. Poll GET /api/books/<bookId> (book.preprocess stage/label/progress and book.status/message) or call get_translation_job (waits for preprocessing and reports errors) until preprocessing completes.",
+    };
+  }
+  try {
+    // Preprocess synchronously so the uploaded book is fully prepared
+    // (source chapters, cover, toc.md, README.md) before returning.
+    const book = await translateBook(record.id);
+    return {
+      ready: true,
+      bookPath: `/library/${record.id}`,
+      chapters: book.chapters.length,
+      tocPath: `/library/${record.id}/toc.md`,
+      message:
+        "Book parsed and prepared. Call get_translation_job to get the chapter list, then translate and save chapters via MCP.",
+    };
+  } catch (error) {
+    console.error("[mcp] preprocess failed", record.id, error);
+    return {
+      ready: false,
+      bookPath: `/library/${record.id}`,
+      message: "File uploaded, but preprocessing failed",
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 async function callTool(name: string, args: Record<string, unknown>, request: Request) {
   switch (name) {
     case "upload_file": {
@@ -784,40 +961,7 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
         data,
         mime: typeof args.mime_type === "string" ? args.mime_type : undefined,
       });
-      const translatable = isTranslatableExtension(record.extension);
-      let translation:
-        | {
-            ready: boolean;
-            bookPath: string;
-            chapters?: number;
-            tocPath?: string;
-            message: string;
-            error?: string;
-          }
-        | undefined;
-      if (translatable) {
-        try {
-          // Preprocess synchronously so the uploaded book is fully prepared
-          // (source chapters, cover, toc.md, README.md) before returning.
-          const book = await translateBook(record.id);
-          translation = {
-            ready: true,
-            bookPath: `/library/${record.id}`,
-            chapters: book.chapters.length,
-            tocPath: `/library/${record.id}/toc.md`,
-            message:
-              "Book parsed and prepared. Call get_translation_job to get the chapter list, then translate and save chapters via MCP.",
-          };
-        } catch (error) {
-          console.error("[mcp] preprocess failed", record.id, error);
-          translation = {
-            ready: false,
-            bookPath: `/library/${record.id}`,
-            message: "File uploaded, but preprocessing failed",
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      }
+      const translation = await prepareUploadedBook(record, { waitForProcessing: true });
       return textContent(
         JSON.stringify(
           {
@@ -830,6 +974,104 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
           2,
         ),
       );
+    }
+
+    case "begin_upload": {
+      const filename = String(args.filename ?? "").trim();
+      if (!filename) {
+        return textContent("Error: 'filename' is required", true);
+      }
+      if (args.total_chunks === undefined || args.total_chunks === null) {
+        return textContent("Error: 'total_chunks' is required", true);
+      }
+      const totalChunks = toExactInteger(args.total_chunks);
+      if (totalChunks === undefined) {
+        return textContent(
+          `Error: 'total_chunks' must be an integer between 1 and ${MAX_UPLOAD_CHUNKS}`,
+          true,
+        );
+      }
+      let sizeBytes: number | undefined;
+      if (args.size_bytes !== undefined && args.size_bytes !== null) {
+        sizeBytes = toExactInteger(args.size_bytes);
+        if (sizeBytes === undefined) {
+          return textContent("Error: 'size_bytes' must be a non-negative integer", true);
+        }
+      }
+      const result = await beginUploadSession({
+        filename,
+        totalChunks,
+        mime: typeof args.mime_type === "string" ? args.mime_type : undefined,
+        sizeBytes,
+      });
+      return textContent(JSON.stringify({ ok: true, ...result }, null, 2));
+    }
+
+    case "upload_file_chunk": {
+      const uploadId = String(args.uploadId ?? "").trim();
+      if (!uploadId) {
+        return textContent("Error: 'uploadId' is required", true);
+      }
+      if (args.chunk_index === undefined || args.chunk_index === null) {
+        return textContent("Error: 'chunk_index' is required (0-based integer)", true);
+      }
+      const chunkIndex = toExactInteger(args.chunk_index);
+      if (chunkIndex === undefined) {
+        return textContent("Error: 'chunk_index' must be a non-negative integer", true);
+      }
+      let totalChunks: number | undefined;
+      if (args.total_chunks !== undefined && args.total_chunks !== null) {
+        totalChunks = toExactInteger(args.total_chunks);
+        if (totalChunks === undefined) {
+          return textContent(
+            `Error: 'total_chunks' must be an integer between 1 and ${MAX_UPLOAD_CHUNKS}`,
+            true,
+          );
+        }
+      }
+      const data = decodeUploadChunkPayload({
+        content_base64: args.content_base64,
+        content: args.content,
+      });
+      const result = await uploadSessionChunk({
+        uploadId,
+        chunkIndex,
+        totalChunks,
+        data,
+      });
+      return textContent(JSON.stringify({ ok: true, ...result }, null, 2));
+    }
+
+    case "finish_upload": {
+      const uploadId = String(args.uploadId ?? "").trim();
+      if (!uploadId) {
+        return textContent("Error: 'uploadId' is required", true);
+      }
+      const { record } = await finishUploadSession(uploadId);
+      const waitForProcessing =
+        args.wait_for_processing !== false && args.async !== true;
+      const translation = await prepareUploadedBook(record, { waitForProcessing });
+      return textContent(
+        JSON.stringify(
+          {
+            ok: true,
+            file: withUrl(record, request),
+            mcp_endpoint: `${publicBaseUrl(request)}/api/mcp`,
+            translation,
+          },
+          null,
+          2,
+        ),
+      );
+    }
+
+    case "abort_upload": {
+      const uploadId = String(args.uploadId ?? "").trim();
+      if (!uploadId) {
+        return textContent("Error: 'uploadId' is required", true);
+      }
+      const result = await abortUploadSession(uploadId);
+      return textContent(JSON.stringify({ ok: true, ...result }, null, 2));
     }
 
     case "list_uploads": {
@@ -1400,7 +1642,7 @@ async function handleRpc(message: any, request: Request): Promise<unknown | null
       capabilities: { tools: { listChanged: false } },
       serverInfo: SERVER_INFO,
       instructions:
-        "Shuyi (书译) MCP server. Use upload_file to store a file, list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters. Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations, glossary.json holds the shared terminology). Large list responses (list_uploads, list_virtual_files, get_translation_job, list_book_images) are paginated: pass offset/limit and follow nextOffset while hasMore is true. Long files should be read in chunks with read_virtual_file's offset + max_chars; responses include totalChars, truncated, hasMore and nextOffset. For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': call get_glossary before translating and follow its source→target terminology consistently, record important new names/terms with update_glossary so parallel sub-agents share them, read source chapters with read_virtual_file (reading subsequent chunks via offset until nextOffset is null), translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For very long chapters whose full payload is too large, use save_translation_chapter_chunk with chunk_index/total_chunks instead; partial chunks do not count as translated until all chunks arrive and the final chunk finalizes exactly like save_translation_chapter. For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. For PDF books, the wrapper persists PDF layout blocks (layout.json) and rebuilds a layout-preserving translated.pdf after chapter saves; keep the same paragraph/heading count and order as the source chapter, or call save_pdf_page_translation with { bookId, page?, blocks: [{ blockId, text }] } (block ids such as p1-b0 from get_translation_job.pdf.pages) to place translations precisely. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one sub-agent per suggested part, each translating only its assigned chapters via read_virtual_file + save_translation_chapter), then merge titles/images and verify. Use plan_translation for a server-side pending-chapter plan with block/image counts, glossary guidance and dispatch instructions, get_pdf_chapter_blocks for per-chapter PDF block counts, and verify_translation for server-side end-to-end verification (status, pending chapters/images, titles, PDF blocks, image placeholders, translated.pdf, README.md/toc.md). Use export_book to get Markdown/JSON/ZIP download URLs for a book, and create_backup to get a full workspace backup ZIP download URL. API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64).",
+        "Shuyi (书译) MCP server. Use upload_file to store a small file in one request (UTF-8 text via content or binary via content_base64), list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. For large files (e.g. large EPUB/PDF/MOBI up to the upload limit), do NOT send the whole file as one base64 JSON payload; use the chunked/resumable workflow begin_upload -> upload_file_chunk -> finish_upload instead (or abort_upload to discard an incomplete session). Each chunk carries at most 16 MB raw bytes (4 MB recommended; base64 is encoded per chunk via content_base64, or text via content), chunks may arrive out of order, resending the same chunk_index overwrites it idempotently, total_chunks/chunk_index are validated, all chunks are required before finish_upload assembles the file, and the total obeys the upload limit (1 GB by default). Incomplete sessions live under UPLOADS_DIR/.mcp-uploads/<uploadId>/ and never appear in list_uploads; they are cleaned up on finish/abort/failure or after 24h of inactivity. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters; upload_file and finish_upload wait for preprocessing by default and return translation metadata, while finish_upload accepts wait_for_processing: false (or async: true) to return immediately with translation.processing: true and translation.bookPath (then poll GET /api/books/<bookId> for book.preprocess stage/label/progress and book.status/message, or call get_translation_job, which waits for preprocessing and surfaces preprocessing errors). Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations, glossary.json holds the shared terminology). Large list responses (list_uploads, list_virtual_files, get_translation_job, list_book_images) are paginated: pass offset/limit and follow nextOffset while hasMore is true. Long files should be read in chunks with read_virtual_file's offset + max_chars; responses include totalChars, truncated, hasMore and nextOffset. For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': call get_glossary before translating and follow its source→target terminology consistently, record important new names/terms with update_glossary so parallel sub-agents share them, read source chapters with read_virtual_file (reading subsequent chunks via offset until nextOffset is null), translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For very long chapters whose full payload is too large, use save_translation_chapter_chunk with chunk_index/total_chunks instead; partial chunks do not count as translated until all chunks arrive and the final chunk finalizes exactly like save_translation_chapter. For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. For PDF books, the wrapper persists PDF layout blocks (layout.json) and rebuilds a layout-preserving translated.pdf after chapter saves; keep the same paragraph/heading count and order as the source chapter, or call save_pdf_page_translation with { bookId, page?, blocks: [{ blockId, text }] } (block ids such as p1-b0 from get_translation_job.pdf.pages) to place translations precisely. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one sub-agent per suggested part, each translating only its assigned chapters via read_virtual_file + save_translation_chapter), then merge titles/images and verify. Use plan_translation for a server-side pending-chapter plan with block/image counts, glossary guidance and dispatch instructions, get_pdf_chapter_blocks for per-chapter PDF block counts, and verify_translation for server-side end-to-end verification (status, pending chapters/images, titles, PDF blocks, image placeholders, translated.pdf, README.md/toc.md). Use export_book to get Markdown/JSON/ZIP download URLs for a book, and create_backup to get a full workspace backup ZIP download URL. API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64); MCP chunked upload: begin_upload -> upload_file_chunk -> finish_upload (abort with abort_upload).",
     });
   }
 

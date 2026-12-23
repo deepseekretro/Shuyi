@@ -384,6 +384,13 @@ test("backup archive packs manifest, translations and optional uploads safely", 
     );
     await writeFile(path.join(uploadsDir, `${MINIMAL_ID}__note.md`), "# note\n");
     await writeFile(path.join(uploadsDir, ".upload-abc.part"), "uploading");
+    const hiddenUploadSession = path.join(
+      uploadsDir,
+      ".mcp-uploads",
+      "0123456789abcdef0123456789abcdef",
+    );
+    await writeFile(path.join(hiddenUploadSession, "session.json"), "{}");
+    await writeFile(path.join(hiddenUploadSession, "chunk-000000.part"), "partial");
     await fs.symlink(
       path.join(outsideDir, "secret.txt"),
       path.join(uploadsDir, "link.txt"),
@@ -462,6 +469,7 @@ test("backup archive packs manifest, translations and optional uploads safely", 
       assert.ok(entries.includes(`uploads/${MINIMAL_ID}__note.md`));
       assert.equal(entries.some((entry) => entry.includes(".part")), false);
       assert.equal(entries.some((entry) => entry.includes("link.txt")), false);
+      assert.equal(entries.some((entry) => entry.includes(".mcp-uploads")), false);
 
       const metadata = JSON.parse(
         (await execFileAsync("unzip", ["-p", full.filePath, "uploads.json"])).stdout,

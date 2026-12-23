@@ -130,6 +130,10 @@ export const POST: APIRoute = async ({ request }) => {
           endpoint: "/api/mcp",
           tools: [
             "upload_file",
+            "begin_upload",
+            "upload_file_chunk",
+            "finish_upload",
+            "abort_upload",
             "list_uploads",
             "get_upload",
             "delete_upload",

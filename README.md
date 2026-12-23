@@ -19,7 +19,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3
 - 书籍插图：EPUB / MOBI 中的图片在解析阶段提取到 `translations/<bookId>/images/`，原文与译文用 `![说明](../images/img-0001.jpg)` 占位保留，阅读器通过 `GET /api/books/[id]/images/[name]` 展示（加载失败显示占位卡片）；保存译文时若模型漏掉图片占位会自动补回
 - 插图文字翻译与重建：不使用 OCR 工具，而是通过 MCP `get_book_image`（或 `read_virtual_file` 读取 `/library/<bookId>/images/<name>`）把图片直接作为 MCP image content 喂给多模态大模型并附带提示词；模型识别外文文字、翻译为简体中文并重建图片（图像编辑/生成工具输出 base64，或生成完整 SVG），再用 `save_book_image` 提交。原图备份在 `translations/<bookId>/images/original/`，阅读器自动显示重建后的中文图片；无外文文字或已是中文的图片用 `mark_skipped: true` 标记
 - 删除上传文件（前端或 `DELETE /api/uploads/[name]`、MCP `delete_upload`）时会同步清理对应的翻译记录与译文目录，不残留「正在翻译」的书籍
-- MCP 大规模 / 长文本支持：每本书共享术语表 `translations/<bookId>/glossary.json`（`get_glossary` / `update_glossary`）；列表接口与翻译任务支持 `offset` / `limit` 分页（`total` / `hasMore` / `nextOffset`）；`read_virtual_file` 支持 `offset` + `max_chars` 分块读取；超长章节可用 `save_translation_chapter_chunk` 分块保存，全部到齐后按与 `save_translation_chapter` 相同逻辑合并落盘
+- MCP 大规模 / 长文本支持：每本书共享术语表 `translations/<bookId>/glossary.json`（`get_glossary` / `update_glossary`）；列表接口与翻译任务支持 `offset` / `limit` 分页（`total` / `hasMore` / `nextOffset`）；`read_virtual_file` 支持 `offset` + `max_chars` 分块读取；超长章节可用 `save_translation_chapter_chunk` 分块保存，全部到齐后按与 `save_translation_chapter` 相同逻辑合并落盘；大文件上传可用 MCP 分块 / 断点续传 `begin_upload` → `upload_file_chunk` → `finish_upload`（`abort_upload` 放弃），避免单个超大 base64 JSON 请求
 - 单书导出（Markdown / JSON / ZIP）与整站备份（ZIP）：支持 HTTP 下载与 MCP `export_book` / `create_backup`，详见下方「导出与备份」
 - 健康检查：`GET /api/health`
 
@@ -28,6 +28,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3
 - `POST /api/upload`：`multipart/form-data`（字段 `file`），或 JSON `{ "filename": "a.md", "content": "..." }` / `{ "filename": "a.png", "content_base64": "..." }`
   - `multipart/form-data` 采用流式写盘，不把整块文件读入内存；超过上限立即中止、清理临时文件并返回 413
   - 上传 `.epub` / `.pdf` / `.mobi` / `.azw3` 时立即返回，原文解析在后台进行；前端轮询 `GET /api/books/[id]` 的 `book.preprocess`（`stage` / `label` / `progress`）显示「读取 → 解压/解析 → 提取章节与图片 → 封面 → 写入 → 生成目录 → 完成」等细分阶段；解析完成后自动启动翻译流程（配置了 Webhook 时通知 Webhook，否则等待 MCP 驱动）
+- MCP 大文件分块上传：`upload_file` 适合小文件（单次请求，文本 `content` 或二进制 `content_base64`）；大文件（如大体积 EPUB / PDF / MOBI）用 `begin_upload`（`filename`、`total_chunks`，可选 `mime_type` / `size_bytes`）→ 多次 `upload_file_chunk`（`uploadId`、从 0 开始的 `chunk_index`、每块单独编码的 `content_base64` 或 UTF-8 `content`，单块原始字节上限 16 MB、建议 ≤ 4 MB；支持乱序与幂等重试覆盖）→ `finish_upload`（`uploadId`，必须集齐全部块后按序流式合并，返回与 `upload_file` 相同的 `file` / `url` / `mcp_endpoint` / `translation`）。`finish_upload` 默认等待预处理（与 `upload_file` 一致）；传 `wait_for_processing: false` 或 `async: true` 则立即返回 `translation.processing: true` 与 `bookPath`，再轮询 `GET /api/books/<id>` 的 `book.preprocess` 或调用 `get_translation_job`。未完成会话存放在 `uploads/.mcp-uploads/<uploadId>/`（不出现在 `list_uploads`、不计入上传列表和备份），完成 / `abort_upload` / 失败时自动清理，超过 24 小时未活动的会话会被机会式清理；总大小仍受 `LIBREGET_MAX_UPLOAD_BYTES`（默认 1 GB）限制
 - `GET /api/uploads`：列出上传文件
 - `GET /api/uploads/[id-or-storedName]`：读取 / 下载文件（`?download=1` 强制附件下载）
 - `DELETE /api/uploads/[id-or-storedName]`：删除上传文件
@@ -39,7 +40,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3
 翻译由大模型驱动，不使用机器翻译接口：
 
 1. 上传 `.epub`、`.pdf` 或 `.mobi`（含 `.azw3`）后，包装器解析原文，按章节（PDF 按页 / 分块，MOBI 按 spine）拆分为 `translations/<uploadId>/source/NNNN.md`，写入 `book.json`；配置了 `LIBREGET_NOTIFY_WEBHOOK` 时发送 `book.translate_requested` Webhook（携带本批章节列表 `batchChapters`），未配置时书籍保持「等待大模型通过 MCP 翻译」，由 MCP 直接驱动。
-2. 预处理会解析 EPUB/PDF/MOBI、提取封面与全部插图、写出 `source/NNNN.md`、`book.json`、`toc.md`、`README.md`；网页 `POST /api/upload` 立即返回并在后台预处理（可通过 `book.preprocess` 查看阶段与进度），MCP `upload_file` 会等待预处理完成后再返回，MCP `get_translation_job` 也会等待预处理结束。
+2. 预处理会解析 EPUB/PDF/MOBI、提取封面与全部插图、写出 `source/NNNN.md`、`book.json`、`toc.md`、`README.md`；网页 `POST /api/upload` 立即返回并在后台预处理（可通过 `book.preprocess` 查看阶段与进度），MCP `upload_file` 与 `finish_upload` 默认等待预处理完成后再返回（`finish_upload` 可用 `wait_for_processing: false` / `async: true` 改为后台预处理），MCP `get_translation_job` 也会等待预处理结束。
 3. 大模型只需调用 `get_translation_job` 获取任务与 `prompt`（已包含整书翻译、图片占位保留、插图文字翻译重建、书名、作者名与目录标题翻译要求），通过 `read_virtual_file` 读取原文，翻译为简体中文后用 `save_translation_chapter` 写回 `chapters/NNNN.md`；保存时必须同时传入中文 `title`，并调用 `update_translation_titles` 更新中文书名 `titleZh`、中文作者名 `authorZh` 与全部章节标题，确保 `toc.md`、`README.md` 与界面书名、作者、目录均为中文。
 4. 插图处理：逐张调用 `get_book_image` 把图片直接交给多模态模型查看（不要使用 OCR 工具），将图中外文文字翻译为简体中文并重建图片，再调用 `save_book_image` 提交 `image_base64` 或 `svg`；没有外文文字或已是中文的图片传 `mark_skipped: true`。`get_translation_job` 返回 `pendingImages`，全部处理完后为空。
 5. 每保存一章更新进度；配置了 Webhook 时，当前批次完成后发送下一批 `book.translate_requested`，全部完成后发送 `book.translated`；未配置 Webhook 时不会报错，全部由 MCP 驱动。
@@ -100,7 +101,11 @@ MCP 工具：
 
 - Endpoint：`POST /api/mcp`（Streamable HTTP，JSON-RPC 2.0）
 - 工具：
-  - `upload_file`：`filename` + `content`（文本）或 `content_base64`（二进制）；上传 EPUB / PDF / MOBI 会自动启动翻译
+  - `upload_file`：`filename` + `content`（文本）或 `content_base64`（二进制），适合小文件单次上传；上传 EPUB / PDF / MOBI 会自动预处理并等待完成后返回翻译元数据；大文件请改用下方分块上传工具
+  - `begin_upload`：`filename`、`total_chunks`（1..10000，可选 `mime_type`、`size_bytes`）创建分块上传会话，返回 `uploadId`、`totalChunks`、`maxChunkBytes`（16 MB）、`recommendedChunkBytes`（4 MB）、`maxUploadBytes`、当前进度（`receivedChunks`、`receivedChunkIndexes`、`nextChunkIndex`、`receivedBytes`、`allChunksReceived`、`completed`）；会话位于 `uploads/.mcp-uploads/<uploadId>/`，不进入 `list_uploads`，24 小时未活动自动清理
+  - `upload_file_chunk`：`uploadId`、`chunk_index`（从 0 开始）、`content_base64`（仅本块原始字节单独 base64 编码，支持 data URL 前缀）或 `content`（UTF-8 文本），可选 `total_chunks` 一致性校验；单块原始字节上限 16 MB（建议 ≤ 4 MB），支持乱序到达，重发同一 `chunk_index` 会原子覆盖（幂等重试），累计超过上传上限会拒绝，不触发最终保存
+  - `finish_upload`：`uploadId`；必须已收到全部 `0..total_chunks-1` 块（缺失时返回缺失索引并保留会话以便续传），随后按索引顺序流式合并为临时文件并 `saveUploadFromPath` 落盘（不全量 `Buffer.concat`），清理会话目录并返回与 `upload_file` 一致的 `file` / `url` / `mcp_endpoint` / `translation`；EPUB / PDF / MOBI 默认同步预处理并返回 `translation`（失败时返回 `ready: false` 与 `error`）；`wait_for_processing: false` 或 `async: true` 立即返回 `translation.processing: true`、`bookPath`，可用 `GET /api/books/<bookId>`（`book.preprocess` / `book.status`）或 `get_translation_job` 轮询预处理结果与错误；合并 / 保存失败会清理会话目录
+  - `abort_upload`：`uploadId`；丢弃未完成会话并删除其临时分块，返回 `{ ok: true, uploadId, aborted: true }`；已完成文件用 `delete_upload` 删除
   - `list_uploads`：列出上传文件；支持 `offset` / `limit` 分页（返回 `total`、`offset`、`limit`、`hasMore`、`nextOffset`）
   - `get_upload`：按 `id` 读取文本（txt/md/json/csv/pdf/docx 等）或图片内容
   - `delete_upload`：按 `id` 删除上传文件
@@ -127,7 +132,7 @@ MCP 工具：
 
 翻译流程完全由 MCP 工具驱动，不需要任何本地脚本；`plan` / `verify` / PDF 块数校验都在服务端完成：
 
-1. `upload_file` 上传 EPUB/PDF/MOBI，服务同步完成预处理并返回 `bookId`。
+1. 上传 EPUB/PDF/MOBI：小文件用 `upload_file` 单次上传；大文件用分块上传 `begin_upload`（`filename`、`total_chunks`）→ 按建议 ≤ 4 MB（原始字节硬上限 16 MB）逐块调用 `upload_file_chunk`（每块单独 base64 编码，可乱序、可幂等重试）→ `finish_upload`（`uploadId`），默认同步完成预处理并返回 `bookId` / `translation`。需要立即返回时 `finish_upload` 传 `wait_for_processing: false` 或 `async: true`，随后轮询 `GET /api/books/<bookId>` 的 `book.preprocess` 或调用 `get_translation_job`；中途放弃调用 `abort_upload`。单文件总大小遵循上传上限（默认 1 GB）。
 2. `get_translation_job` 获取 `prompt`、章节列表、术语表 `glossary` 与进度；`plan_translation`（可选 `parts`、`prompt`）获取待译章节、分段建议、每章块数与图片数，以及 `dispatch` 并行子 Agent 派遣说明（章节较多时自动为每个分段并行派遣一个子 Agent，各自只翻译分配的章节）。列表较大时用 `offset` / `limit`（以及 `image_offset` / `page_offset` 等）翻页，跟随 `hasMore` / `nextOffset`。
 3. 翻译前调用 `get_glossary` 读取本书共享术语表，严格遵循已有译名；翻译中发现重要人名、地名、术语时用 `update_glossary` 增量添加（`replace: true` 可整体替换，`remove` 或 `entries: [{ source, remove: true }]` 删除），让并行子 Agent 与后续章节保持一致。
 4. `read_virtual_file` 读取 `/library/<bookId>/source/NNNN.md`（长文件用 `offset` + `max_chars` 分块，直到 `nextOffset` 为 `null`），模型翻译后调用 `save_translation_chapter` 写回中文标题与译文；单章过长时改用 `save_translation_chapter_chunk`（`chunk_index` / `total_chunks` / 首块 `title`，可 `reset: true` 重来，分块未到齐不会计入已译），最后一块到齐后与 `save_translation_chapter` 同样落盘；PDF 可用 `get_pdf_chapter_blocks` 校验块数，或用 `save_pdf_page_translation` 按块保存。
@@ -174,7 +179,7 @@ pnpm test
 HOST=127.0.0.1 PORT=4321 node --env-file=.env dist/server/entry.mjs
 ```
 
-`pnpm test` 使用 Node 内置测试运行器（`node --test`），通过 `tests/register.mjs` 解析 `@/*` 别名并把 `LIBREGET_TRANSLATION_DIR` / `LIBREGET_UPLOAD_DIR` 指向临时目录，不会读写真实的 `translations/` 与 `uploads/`；覆盖 ZIP 写入与解包校验、导出 Markdown / JSON / ZIP、整站备份（含 `includeUploads` 与临时文件 / 符号链接过滤）、上传扩展名嗅探与文件名清理、阅读进度校验、VFS 路径安全、章节保存与标题更新，以及 PDF 版式块解析 / 映射。测试依赖系统 `unzip` 校验归档完整性。
+`pnpm test` 使用 Node 内置测试运行器（`node --test`），通过 `tests/register.mjs` 解析 `@/*` 别名并把 `LIBREGET_TRANSLATION_DIR` / `LIBREGET_UPLOAD_DIR` 指向临时目录，不会读写真实的 `translations/` 与 `uploads/`；覆盖 ZIP 写入与解包校验、导出 Markdown / JSON / ZIP、整站备份（含 `includeUploads` 与临时文件 / 符号链接 / `.mcp-uploads` 会话过滤）、上传扩展名嗅探与文件名清理、MCP 分块上传会话（乱序 / 幂等重试 / 校验 / 大小上限 / 清理与过期回收）、阅读进度校验、VFS 路径安全、章节保存与标题更新，以及 PDF 版式块解析 / 映射。测试依赖系统 `unzip` 校验归档完整性。
 
 `pnpm dev` / `pnpm build` 会先执行 `scripts/prepare-pdfjs.mjs`，把 `pdfjs-dist` 的 worker、cmaps 与 standard_fonts 复制到 `public/pdfjs/`（已 gitignore），供浏览器端 PDF 阅读器离线加载。中文字体默认读取 `assets/fonts/NotoSansSC-Regular.otf` 与 `NotoSansSC-Bold.otf`，也可用 `LIBREGET_FONT_DIR` 指定字体目录。
 
