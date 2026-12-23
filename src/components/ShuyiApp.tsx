@@ -509,7 +509,9 @@ export default function ShuyiApp() {
   const readerCardRef = useRef<HTMLDivElement>(null);
   const readerScrollRef = useRef<HTMLDivElement>(null);
   const progressLinkRef = useRef<HTMLButtonElement | null>(null);
+  const lastSidebarTocBookRef = useRef<string | null>(null);
   const [tocJumpTick, setTocJumpTick] = useState(0);
+  const [sidebarTocScrollTick, setSidebarTocScrollTick] = useState(0);
   const [readingProgress, setReadingProgress] = useState<
     Record<string, ReadingProgress>
   >({});
@@ -1114,6 +1116,8 @@ export default function ShuyiApp() {
       );
       setExpandedBookId(bookId);
       setReaderOpen(true);
+      lastSidebarTocBookRef.current = null;
+      setSidebarTocScrollTick((tick) => tick + 1);
       setTocJumpTick((tick) => tick + 1);
       const book = bookById.get(bookId);
       if (book?.status === "done") {
@@ -1369,20 +1373,23 @@ export default function ShuyiApp() {
     };
   }, [activeFile?.path, activeTocProgressTarget, tocJumpTick]);
 
-  const lastSidebarTocScrollKeyRef = useRef("");
   useEffect(() => {
-    if (!expandedBookId) return;
+    if (!expandedBookId) {
+      lastSidebarTocBookRef.current = null;
+      return;
+    }
+    // Only auto-scroll the sidebar TOC once when a book is opened; clicking
+    // TOC entries or the toc.md button must not move the sidebar scrollbar.
+    if (lastSidebarTocBookRef.current === expandedBookId) return;
     const saved = readingProgress[expandedBookId];
     if (saved?.kind !== "chapter" || !saved.chapterId) return;
-    const key = `${expandedBookId}:${saved.chapterId}:${tocJumpTick}`;
-    if (lastSidebarTocScrollKeyRef.current === key) return;
     const container = document.querySelector<HTMLElement>(
       `[data-book-toc="${expandedBookId}"]`,
     );
     const item = container?.querySelector<HTMLElement>('[data-last-read="true"]');
     const scroller = item?.closest<HTMLElement>(".vfs-scroll");
     if (!item || !scroller) return;
-    lastSidebarTocScrollKeyRef.current = key;
+    lastSidebarTocBookRef.current = expandedBookId;
     const scrollerRect = scroller.getBoundingClientRect();
     const itemRect = item.getBoundingClientRect();
     const targetTop =
@@ -1391,7 +1398,7 @@ export default function ShuyiApp() {
       scroller.clientHeight / 2 +
       itemRect.height / 2;
     scroller.scrollTop = Math.max(0, Math.round(targetTop));
-  }, [expandedBookId, readingProgress, tocJumpTick]);
+  }, [expandedBookId, readingProgress, sidebarTocScrollTick]);
 
   const activeReaderBookId = activeFile?.bookId ?? activePdf?.bookId ?? null;
   const activeBook = activeReaderBookId
