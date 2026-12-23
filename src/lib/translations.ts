@@ -1575,6 +1575,9 @@ function buildTranslationPrompt(
     `${step++}. 逐章完整翻译为自然流畅的简体中文，不漏译、不概括、不添加原文没有的内容；保留 Markdown 标题、段落、列表、引用、表格等结构。`,
   );
   lines.push(
+    `${step++}. 并行翻译：章节较多时（例如超过 6 章或总字数超过 6 万），先调用 plan_translation 获取分段建议（parts），然后自动并行派遣多个子 Agent（每个分段一个子 Agent，同时处理多个分段），让每个子 Agent 通过同一套 MCP 工具 read_virtual_file 读取自己负责的章节、翻译并调用 save_translation_chapter 保存；子 Agent 之间不要重复处理同一章，全部完成后由主 Agent 统一处理书名/作者/目录标题、插图与 verify_translation。服务端按书籍加锁串行落盘，并发保存是安全的；PDF 书籍在 LIBREGET_DEFER_PDF_REBUILD=true 时全部保存完成后调用 rebuild_translated_pdf 统一重建。`,
+  );
+  lines.push(
     `${step++}. 保留图片占位：原文中的 \`![说明](../images/xxx.jpg)\` 行必须保留在译文中，可翻译说明文字，但图片路径 \`../images/xxx.jpg\` 不得修改、删除或编造；没有图片的章节不要新增图片。`,
   );
   if (imageCount > 0) {
@@ -1630,7 +1633,7 @@ function translationRequestPayload(
     localMcpEndpoint: "http://127.0.0.1:4321/api/mcp",
     tocTranslationRequired: true,
     instructions:
-      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (no OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout/style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text with mark_skipped: true. For PDF books, keep the original paragraph/heading count and order in each chapter so the wrapper can map translations back onto the original PDF layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from get_translation_job.pdf.pages or /library/<bookId>/layout.json.",
+      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (no OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout/style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text with mark_skipped: true. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one per suggested part), each translating its assigned chapters over MCP with read_virtual_file and save_translation_chapter; then merge titles/images and run verify_translation. For PDF books, keep the original paragraph/heading count and order in each chapter so the wrapper can map translations back onto the original PDF layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from get_translation_job.pdf.pages or /library/<bookId>/layout.json.",
     prompt: buildTranslationPrompt(book, imageCount, pendingImageCount),
   };
 }
@@ -1945,7 +1948,7 @@ export async function getTranslationJob(bookId: string): Promise<{
       !authorZhTranslated ||
       toc.some((item) => !item.titleTranslated),
     instructions:
-      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (do not use OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout and style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with save_book_image and mark_skipped: true. For PDF books, keep the original paragraph/heading count and order in each chapter so translations map back onto layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from pdf.pages or /library/<bookId>/layout.json.",
+      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (do not use OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout and style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with save_book_image and mark_skipped: true. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one per suggested part), each translating its assigned chapters over MCP with read_virtual_file and save_translation_chapter; then merge titles/images and run verify_translation. For PDF books, keep the original paragraph/heading count and order in each chapter so translations map back onto layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from pdf.pages or /library/<bookId>/layout.json.",
     prompt: buildTranslationPrompt(book, images.length, pendingImages.length),
   };
 }
@@ -2058,6 +2061,12 @@ export async function planBookTranslation(
         }
       : {}),
     parts,
+    dispatch: {
+      strategy: "parallel_subagents",
+      suggestedSubagents: parts.length,
+      instructions:
+        "Automatically dispatch one sub-agent per part in parallel (up to the number of parts). Give each sub-agent the bookId, its assigned chapter indexes/ids and source paths, and instruct it to translate only those chapters over MCP: read_virtual_file on each source path, translate into Simplified Chinese, then save_translation_chapter with the Chinese title. Sub-agents must not overlap chapters. After all sub-agents finish, the main agent updates titleZh/authorZh/all chapter titles with update_translation_titles, handles pendingImages, calls rebuild_translated_pdf when PDF rebuild was deferred, and runs verify_translation.",
+    },
     ...(options.prompt ? { prompt: job.prompt, instructions: job.instructions } : {}),
   };
 }

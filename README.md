@@ -75,7 +75,7 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
   - `list_virtual_files`：列出 `/library` 虚拟目录中的译书、原文与章节
   - `read_virtual_file`：读取虚拟目录中的原文或译文文件（Markdown / JSON）；读取 `/library/<bookId>/images/<name>` 时直接返回 MCP image content 与插图翻译提示词
   - `get_translation_job`：`bookId`，返回 `ready`、`imageCount`、`imagesTranslated`、`imagesSkipped`、`pendingImages`、`imagePrompt`、可直接使用的翻译提示词 `prompt`（含整书翻译、图片占位保留 `![说明](../images/xxx.jpg)`、插图文字翻译重建、书名、作者名与目录翻译要求）、进度、待译章节、当前批次 `batch`、`batchChapters`、作者翻译状态 `authorZhTranslated`，以及目录标题 `toc` 与 `tocTranslationRequired`；PDF 书籍额外返回 `pdf`（`layout`、`pageCount`、`translatedPdfFile`、`buildError` 与按页分组的 `pages`：`blockId`、原文 `text`、是否已译 `translated`、`translation`）
-  - `plan_translation`：`bookId`、可选 `parts`、可选 `prompt`；服务端生成待译计划：待译章节、每章字数 / 块数 / 图片数、并行分段建议（默认按约 6 万字分段），远程 MCP 可直接调用
+  - `plan_translation`：`bookId`、可选 `parts`、可选 `prompt`；服务端生成待译计划：待译章节、每章字数 / 块数 / 图片数、并行分段建议（默认按约 6 万字分段）与 `dispatch`（提示调用方自动为每个分段并行派遣子 Agent），远程 MCP 可直接调用
   - `verify_translation`：`bookId`；服务端端到端验收：`status=done`、`pendingChapters`、`tocTranslationRequired`、书名 / 作者中文翻译、`pendingImages`、中文目录标题、PDF 块数（对照 `layout.json`）、图片占位缺失 / 顺序、`translated.pdf` 是否存在且非空、`README.md` / `toc.md`，返回 `{ ok, issues, warnings, ... }`，远程 MCP 可直接调用
   - `get_pdf_chapter_blocks`：`bookId`、可选 `include_block_ids`；返回 PDF 每章对应的版式块数量（及可选 blockId 列表），供远程批量保存前校验段落数
   - `list_book_images`：`bookId`，列出插图文件名、URL、是否已翻译 / 跳过、`pendingImages` 与提示词
@@ -91,7 +91,7 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
 翻译流程完全由 MCP 工具驱动，不需要任何本地脚本；`plan` / `verify` / PDF 块数校验都在服务端完成：
 
 1. `upload_file` 上传 EPUB/PDF/MOBI，服务同步完成预处理并返回 `bookId`。
-2. `get_translation_job` 获取 `prompt`、章节列表与进度；`plan_translation`（可选 `parts`、`prompt`）获取待译章节、分段建议、每章块数与图片数。
+2. `get_translation_job` 获取 `prompt`、章节列表与进度；`plan_translation`（可选 `parts`、`prompt`）获取待译章节、分段建议、每章块数与图片数，以及 `dispatch` 并行子 Agent 派遣说明（章节较多时自动为每个分段并行派遣一个子 Agent，各自只翻译分配的章节）。
 3. `read_virtual_file` 读取 `/library/<bookId>/source/NNNN.md`，模型翻译后调用 `save_translation_chapter` 写回中文标题与译文；PDF 可用 `get_pdf_chapter_blocks` 校验块数，或用 `save_pdf_page_translation` 按块保存。
 4. `update_translation_titles` 写入 `titleZh`、`authorZh` 与全部中文目录标题；`list_book_images` / `get_book_image` / `save_book_image` 处理插图（多模态模型直接看图重建，不使用 OCR）。
 5. 延迟重建模式下调用 `rebuild_translated_pdf` 统一生成 `translated.pdf`。
