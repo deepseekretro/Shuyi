@@ -417,7 +417,6 @@ export default function ShuyiApp() {
   // Translated books & virtual library
   const [books, setBooks] = useState<BookRecord[]>([]);
   const [booksLoading, setBooksLoading] = useState(false);
-  const [booksLoadedOnce, setBooksLoadedOnce] = useState(false);
   const [translatingIds, setTranslatingIds] = useState<Record<string, boolean>>({});
   const [vfsPath, setVfsPath] = useState("/library");
   const [vfsEntries, setVfsEntries] = useState<VfsEntry[]>([]);
@@ -426,12 +425,12 @@ export default function ShuyiApp() {
   const [activeFile, setActiveFile] = useState<VfsFile | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [copiedVfsPath, setCopiedVfsPath] = useState(false);
-  const autoOpenedBookRef = useRef(false);
   const vfsPathRef = useRef("/library");
   const historyRef = useRef<ReaderHistoryEntry[]>([]);
   const historyIndexRef = useRef(-1);
   const [historyIndex, setHistoryIndex] = useState(-1);
   const [historyCount, setHistoryCount] = useState(0);
+  const [readerOpen, setReaderOpen] = useState(false);
   const [readerFullscreen, setReaderFullscreen] = useState(false);
   const [libraryCategory, setLibraryCategory] = useState<"uploads" | "translated">(
     "translated",
@@ -546,7 +545,6 @@ export default function ShuyiApp() {
       }
     } finally {
       if (!silent) setBooksLoading(false);
-      setBooksLoadedOnce(true);
     }
   }, []);
 
@@ -602,6 +600,7 @@ export default function ShuyiApp() {
         await loadVfs(entry.path);
         return;
       }
+      setReaderOpen(true);
       const parent = entry.path.split("/").slice(0, -1).join("/") || "/library";
       await Promise.all([
         vfsPathRef.current === parent ? Promise.resolve() : loadVfs(parent),
@@ -640,6 +639,7 @@ export default function ShuyiApp() {
 
   const loadBookToc = useCallback(
     async (bookId: string) => {
+      setReaderOpen(true);
       setActiveFile(null);
       historyRef.current = [];
       historyIndexRef.current = -1;
@@ -653,17 +653,6 @@ export default function ShuyiApp() {
       await openVfsFile(toc);
     },
     [loadVfs, openVfsFile, pushHistory],
-  );
-
-  const openBook = useCallback(
-    async (bookId: string) => {
-      setLibraryCategory("translated");
-      setSelectedBookId(bookId);
-      setSelectedUploadId(null);
-      setExpandedBookId(bookId);
-      await loadBookToc(bookId);
-    },
-    [loadBookToc],
   );
 
   const startTranslation = useCallback(
@@ -716,17 +705,6 @@ export default function ShuyiApp() {
     return () => window.clearInterval(id);
   }, [hasTranslatingBooks, refreshBooks, loadVfs, vfsPath]);
 
-  // Open the newest translated book automatically once after the first load.
-  useEffect(() => {
-    if (!booksLoadedOnce || autoOpenedBookRef.current) return;
-    const readyBook = books.find((book) => book.status === "done");
-    if (readyBook) {
-      autoOpenedBookRef.current = true;
-      void openBook(readyBook.id);
-    } else {
-      void loadVfs("/library");
-    }
-  }, [booksLoadedOnce, books, openBook, loadVfs]);
   const uploadFile = useCallback(async (file: File) => {
     setUploading(true);
     setUploadError(null);
@@ -863,20 +841,32 @@ export default function ShuyiApp() {
     return Array.from(jobs.values());
   }, [books, translatingIds, bookById, uploads]);
 
+  const openBook = useCallback(
+    async (bookId: string) => {
+      setSelectedBookId(bookId);
+      setSelectedUploadId(
+        uploads.some((upload) => upload.id === bookId) ? bookId : null,
+      );
+      setExpandedBookId(bookId);
+      setReaderOpen(true);
+      const book = bookById.get(bookId);
+      if (book?.status === "done") {
+        await loadBookToc(bookId);
+      } else {
+        setActiveFile(null);
+      }
+    },
+    [bookById, loadBookToc, uploads],
+  );
+
   const handleBookSelect = useCallback(
     (book: BookRecord) => {
       const isSame = expandedBookId === book.id;
       setSelectedBookId(book.id);
       setSelectedUploadId(null);
       setExpandedBookId(isSame ? null : book.id);
-      if (isSame) return;
-      if (book.status === "done") {
-        void loadBookToc(book.id);
-      } else {
-        setActiveFile(null);
-      }
     },
-    [expandedBookId, loadBookToc],
+    [expandedBookId],
   );
 
   const handleUploadSelect = useCallback(
@@ -886,14 +876,8 @@ export default function ShuyiApp() {
       setSelectedUploadId(upload.id);
       setSelectedBookId(book ? book.id : null);
       setExpandedBookId(isSame ? null : upload.id);
-      if (isSame) return;
-      if (book?.status === "done") {
-        void loadBookToc(book.id);
-      } else {
-        setActiveFile(null);
-      }
     },
-    [bookById, expandedBookId, loadBookToc],
+    [bookById, expandedBookId],
   );
 
   const openChapter = useCallback(
@@ -901,6 +885,7 @@ export default function ShuyiApp() {
       setSelectedBookId(book.id);
       setSelectedUploadId(null);
       setExpandedBookId(book.id);
+      setReaderOpen(true);
       void visitReaderTarget({
         kind: "file",
         path: `/library/${book.id}/chapters/${chapter.id}.md`,
@@ -913,6 +898,7 @@ export default function ShuyiApp() {
     (book: BookRecord) => {
       setSelectedBookId(book.id);
       setSelectedUploadId(null);
+      setReaderOpen(true);
       void visitReaderTarget({
         kind: "file",
         path: `/library/${book.id}/toc.md`,
@@ -962,6 +948,11 @@ export default function ShuyiApp() {
     if (readerFullscreen) exitReaderFullscreen();
     else enterReaderFullscreen();
   }, [readerFullscreen, enterReaderFullscreen, exitReaderFullscreen]);
+
+  const closeReader = useCallback(() => {
+    exitReaderFullscreen();
+    setReaderOpen(false);
+  }, [exitReaderFullscreen]);
 
   useEffect(() => {
     const onChange = () => {
@@ -1072,6 +1063,7 @@ export default function ShuyiApp() {
         !event.metaKey &&
         !event.ctrlKey &&
         !event.altKey &&
+        readerOpen &&
         activeFile
       ) {
         event.preventDefault();
@@ -1084,6 +1076,7 @@ export default function ShuyiApp() {
   }, [
     uploadDialogOpen,
     mcpDialogOpen,
+    readerOpen,
     readerFullscreen,
     activeFile,
     exitReaderFullscreen,
@@ -1222,7 +1215,14 @@ export default function ShuyiApp() {
 
       <PolishedToaster position="top-right" theme="light" />
 
-      <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-[220px_340px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] lg:overflow-hidden xl:grid-cols-[240px_380px_minmax(0,1fr)]">
+      <div
+        className={cn(
+          "grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-rows-[minmax(0,1fr)] lg:overflow-hidden",
+          readerOpen
+            ? "lg:grid-cols-[220px_340px_minmax(0,1fr)] xl:grid-cols-[240px_380px_minmax(0,1fr)]"
+            : "lg:grid-cols-[220px_minmax(0,1fr)] xl:grid-cols-[240px_minmax(0,1fr)]",
+        )}
+      >
         {/* Left column: categories and actions */}
         <aside className="flex min-h-0 flex-col border-b border-border/70 bg-muted/25 lg:border-r lg:border-b-0">
           <div className="flex shrink-0 items-center gap-2.5 border-b border-border/60 bg-card/60 px-3 py-2.5">
@@ -1352,7 +1352,7 @@ export default function ShuyiApp() {
             ) : null}
 
             <p className="px-1 text-[10px] leading-relaxed text-muted-foreground">
-              在中间栏点击书籍可展开目录，再点击章节在右侧阅读。翻译进度会显示在右下角浮动层，可随时缩小到底部栏。
+              在中间栏浏览书籍卡片，点击「阅读」进入三栏阅读。翻译进度会显示在右下角浮动层，可随时缩小到底部栏。
             </p>
           </div>
 
@@ -1431,7 +1431,10 @@ export default function ShuyiApp() {
               </p>
               <p className="text-[10px] text-muted-foreground">
                 {libraryCategory === "uploads" ? uploads.length : books.length}{" "}
-                本 · 点击书籍展开目录
+                本 ·{" "}
+                {readerOpen
+                  ? "点击书籍展开目录"
+                  : "点击「阅读」进入三栏阅读"}
               </p>
             </div>
             <div className="flex shrink-0 items-center gap-1">
@@ -1465,6 +1468,184 @@ export default function ShuyiApp() {
               </button>
             </div>
           </div>
+          {!readerOpen ? (
+            <div className="vfs-scroll min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
+              {libraryCategory === "translated" ? (
+                books.length === 0 ? (
+                  <div className="px-4 py-10 text-center text-xs text-muted-foreground">
+                    还没有翻译过的书籍
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-3">
+                    {books.map((book) => {
+                      const selected =
+                        selectedBookId === book.id && !selectedUploadId;
+                      return (
+                        <article
+                          key={book.id}
+                          className={cn(
+                            "flex flex-col overflow-hidden rounded-xl border bg-card/80 shadow-sm transition-all hover:-translate-y-0.5 hover:shadow-md",
+                            selected
+                              ? "border-emerald-300 ring-2 ring-emerald-200/70"
+                              : "border-border/70",
+                          )}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleBookSelect(book)}
+                            aria-label={`选择 ${book.titleZh}`}
+                            className="block aspect-[2/3] w-full cursor-pointer overflow-hidden bg-muted/40"
+                          >
+                            <img
+                              src={`/api/books/${book.id}/cover`}
+                              alt={`${book.titleZh} 封面`}
+                              loading="lazy"
+                              className="h-full w-full object-cover"
+                            />
+                          </button>
+                          <div className="flex flex-1 flex-col gap-1 p-2.5">
+                            <p className="line-clamp-2 text-xs leading-snug font-semibold">
+                              {book.titleZh}
+                            </p>
+                            <p className="truncate text-[10px] text-muted-foreground">
+                              {book.author ?? book.title}
+                            </p>
+                            <div className="mt-auto flex items-center justify-between gap-1.5 pt-1.5">
+                              {renderBookStatus(book)}
+                              {book.status === "done" ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void openBook(book.id)}
+                                  className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
+                                >
+                                  <BookOpen className="size-3" />
+                                  阅读
+                                </button>
+                              ) : book.status === "error" ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void startTranslation(book.id)}
+                                  className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+                                >
+                                  <Languages className="size-3" />
+                                  重试
+                                </button>
+                              ) : (
+                                <span className="text-[10px] text-muted-foreground">
+                                  {book.translatedDocuments}/
+                                  {book.totalDocuments || "?"} 章
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )
+              ) : uploads.length === 0 ? (
+                <div className="px-4 py-10 text-center text-xs text-muted-foreground">
+                  还没有上传的书籍
+                </div>
+              ) : (
+                <div className="grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-3">
+                  {uploads.map((upload) => {
+                    const book = bookById.get(upload.id);
+                    const selected = selectedUploadId === upload.id;
+                    const isTranslatable = [".epub", ".pdf"].includes(
+                      upload.extension.toLowerCase(),
+                    );
+                    const busy =
+                      Boolean(translatingIds[upload.id]) ||
+                      book?.status === "translating";
+                    return (
+                      <article
+                        key={upload.id}
+                        className={cn(
+                          "flex flex-col overflow-hidden rounded-xl border bg-card/80 shadow-sm transition-all hover:-translate-y-0.5 hover:shadow-md",
+                          selected
+                            ? "border-emerald-300 ring-2 ring-emerald-200/70"
+                            : "border-border/70",
+                        )}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleUploadSelect(upload)}
+                          aria-label={`选择 ${upload.name}`}
+                          className="relative block aspect-[2/3] w-full cursor-pointer overflow-hidden bg-muted/40"
+                        >
+                          {book ? (
+                            <img
+                              src={`/api/books/${book.id}/cover`}
+                              alt={`${book.titleZh} 封面`}
+                              loading="lazy"
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <span className="flex h-full w-full items-center justify-center text-muted-foreground">
+                              {fileIcon(upload.name)}
+                            </span>
+                          )}
+                        </button>
+                        <div className="flex flex-1 flex-col gap-1 p-2.5">
+                          <p className="line-clamp-2 text-xs leading-snug font-semibold">
+                            {book?.titleZh ?? upload.name}
+                          </p>
+                          <p className="truncate text-[10px] text-muted-foreground">
+                            {upload.name}
+                          </p>
+                          <div className="mt-auto flex items-center justify-between gap-1.5 pt-1.5">
+                            {book ? (
+                              renderBookStatus(book)
+                            ) : (
+                              <span className="rounded-full border border-border/70 bg-card/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                                {upload.extension.replace(".", "").toUpperCase() ||
+                                  "FILE"}
+                              </span>
+                            )}
+                            {book?.status === "done" ? (
+                              <button
+                                type="button"
+                                onClick={() => void openBook(upload.id)}
+                                className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
+                              >
+                                <BookOpen className="size-3" />
+                                阅读
+                              </button>
+                            ) : book?.status === "error" ? (
+                              <button
+                                type="button"
+                                onClick={() => void startTranslation(upload.id)}
+                                className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+                              >
+                                <Languages className="size-3" />
+                                重试
+                              </button>
+                            ) : isTranslatable ? (
+                              busy ? (
+                                <span className="text-[10px] text-muted-foreground">
+                                  翻译中…
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => void startTranslation(upload.id)}
+                                  className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
+                                >
+                                  <Languages className="size-3" />
+                                  翻译
+                                </button>
+                              )
+                            ) : null}
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : (
           <div className="vfs-scroll min-h-0 flex-1 overflow-y-auto">
             {libraryCategory === "translated" ? (
               books.length === 0 ? (
@@ -1675,9 +1856,11 @@ export default function ShuyiApp() {
               })
             )}
           </div>
+          )}
         </section>
 
-        {/* Right column: reader / book detail */}
+        {/* Right column: reader / book detail (only in three-column reading mode) */}
+        {readerOpen ? (
         <div
           ref={readerCardRef}
           className={cn(
@@ -1688,6 +1871,15 @@ export default function ShuyiApp() {
         >
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-muted/25 px-3 py-2">
             <div className="flex min-w-0 flex-1 items-center gap-2">
+              <button
+                type="button"
+                onClick={closeReader}
+                aria-label="收起阅读区"
+                title="收起阅读区（返回两栏）"
+                className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border/80 bg-card/60 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+              >
+                <X className="size-3.5" />
+              </button>
               <div className="flex shrink-0 items-center gap-1">
                 <button
                   type="button"
@@ -2034,11 +2226,12 @@ export default function ShuyiApp() {
               <EmptyState
                 icon={<BookOpen className="size-5" />}
                 title="选择一本书开始阅读"
-                description="在中间栏点击书籍展开目录，再点击章节即可在这里阅读中文译文。"
+                description="在中间栏点击书籍卡片上的「阅读」按钮，即可进入三栏阅读模式。"
               />
             </div>
           )}
         </div>
+        ) : null}
       </div>
 
       {/* Floating translation progress layer / minimized bottom bar */}
