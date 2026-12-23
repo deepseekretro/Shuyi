@@ -13,6 +13,7 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  BookMarked,
   BookOpen,
   Check,
   ChevronDown,
@@ -36,6 +37,7 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  Save,
   Sparkles,
   Trash2,
   Type,
@@ -522,6 +524,470 @@ function EmptyState({
 }
 
 /* ------------------------------------------------------------------ */
+/* Glossary dialog                                                     */
+/* ------------------------------------------------------------------ */
+
+interface GlossaryEntry {
+  source: string;
+  target: string;
+  note?: string;
+  category?: string;
+}
+
+interface GlossaryPayload {
+  bookId: string;
+  path: string;
+  exists: boolean;
+  version: 1;
+  entries: GlossaryEntry[];
+  count: number;
+  updatedAt?: string;
+}
+
+interface GlossaryDraftEntry {
+  id: string;
+  source: string;
+  target: string;
+  note: string;
+  category: string;
+}
+
+let glossaryDraftSeq = 0;
+function nextGlossaryDraftId(): string {
+  glossaryDraftSeq += 1;
+  return `glossary-draft-${glossaryDraftSeq}`;
+}
+
+function toGlossaryDrafts(entries: GlossaryEntry[]): GlossaryDraftEntry[] {
+  return entries.map((entry) => ({
+    id: nextGlossaryDraftId(),
+    source: entry.source ?? "",
+    target: entry.target ?? "",
+    note: entry.note ?? "",
+    category: entry.category ?? "",
+  }));
+}
+
+function glossarySignature(
+  entries: Array<{ source: string; target: string; note?: string; category?: string }>,
+): string {
+  return JSON.stringify(
+    entries.map((entry) => [
+      (entry.source ?? "").trim(),
+      (entry.target ?? "").trim(),
+      (entry.note ?? "").trim(),
+      (entry.category ?? "").trim(),
+    ]),
+  );
+}
+
+function GlossaryDialog({
+  bookId,
+  bookTitle,
+  onClose,
+  onCountChange,
+}: {
+  bookId: string;
+  bookTitle: string;
+  onClose: () => void;
+  onCountChange: (bookId: string, count: number) => void;
+}) {
+  const [entries, setEntries] = useState<GlossaryDraftEntry[]>([]);
+  const [savedSignature, setSavedSignature] = useState("[]");
+  const [loaded, setLoaded] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const listEndRef = useRef<HTMLDivElement | null>(null);
+
+  const dirty = loaded && glossarySignature(entries) !== savedSignature;
+
+  const fetchGlossary = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const data = await api<{ ok: true; glossary: GlossaryPayload }>(
+          `/api/books/${encodeURIComponent(bookId)}/glossary`,
+          { signal },
+        );
+        const nextEntries = data.glossary.entries ?? [];
+        setEntries(toGlossaryDrafts(nextEntries));
+        setSavedSignature(glossarySignature(nextEntries));
+        setLoaded(true);
+        onCountChange(bookId, data.glossary.count ?? nextEntries.length);
+      } catch (err) {
+        if (signal?.aborted) return;
+        setError(errorMessage(err));
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
+    },
+    [bookId, onCountChange],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchGlossary(controller.signal);
+    return () => controller.abort();
+  }, [fetchGlossary]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      if (!saving) onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose, saving]);
+
+  const addEntry = () => {
+    if (saving || loading) return;
+    setEntries((prev) => [
+      ...prev,
+      { id: nextGlossaryDraftId(), source: "", target: "", note: "", category: "" },
+    ]);
+    setNotice(null);
+    window.setTimeout(() => {
+      listEndRef.current?.scrollIntoView({ block: "nearest" });
+    }, 0);
+  };
+
+  const updateEntry = (
+    id: string,
+    field: "source" | "target" | "note" | "category",
+    value: string,
+  ) => {
+    setEntries((prev) =>
+      prev.map((entry) => (entry.id === id ? { ...entry, [field]: value } : entry)),
+    );
+    setNotice(null);
+  };
+
+  const removeEntry = (id: string) => {
+    if (saving) return;
+    setEntries((prev) => prev.filter((entry) => entry.id !== id));
+    setNotice(null);
+  };
+
+  const reload = () => {
+    if (saving || loading) return;
+    if (dirty && !window.confirm("放弃未保存的修改并重新加载术语表？")) return;
+    setNotice(null);
+    void fetchGlossary();
+  };
+
+  const save = async () => {
+    if (saving || loading || !loaded) return;
+    setError(null);
+    setNotice(null);
+    const cleaned: GlossaryEntry[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < entries.length; i += 1) {
+      const row = entries[i];
+      const source = row.source.trim();
+      const target = row.target.trim();
+      const note = row.note.trim();
+      const category = row.category.trim();
+      if (!source && !target && !note && !category) continue;
+      if (!source) {
+        setError(`第 ${i + 1} 条术语缺少原文术语`);
+        return;
+      }
+      if (!target) {
+        setError(`第 ${i + 1} 条术语「${source}」缺少中文译名`);
+        return;
+      }
+      const key = source.toLowerCase();
+      if (seen.has(key)) {
+        setError(`原文术语「${source}」重复出现，请合并为一条`);
+        return;
+      }
+      seen.add(key);
+      cleaned.push({
+        source,
+        target,
+        ...(note ? { note } : {}),
+        ...(category ? { category } : {}),
+      });
+    }
+    setSaving(true);
+    try {
+      const data = await api<{ ok: true; glossary: GlossaryPayload }>(
+        `/api/books/${encodeURIComponent(bookId)}/glossary`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ entries: cleaned, replace: true }),
+        },
+      );
+      const nextEntries = data.glossary.entries ?? [];
+      setEntries(toGlossaryDrafts(nextEntries));
+      setSavedSignature(glossarySignature(nextEntries));
+      onCountChange(bookId, data.glossary.count ?? nextEntries.length);
+      setNotice(`已保存，共 ${data.glossary.count ?? nextEntries.length} 条术语`);
+      showPolishedToast({
+        title: "术语表已保存",
+        description: `${bookTitle} · ${data.glossary.count ?? nextEntries.length} 条`,
+        rimVariant: "success",
+      });
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const close = () => {
+    if (!saving) onClose();
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-[150] flex items-center justify-center bg-foreground/20 p-3 backdrop-blur-sm sm:p-4"
+      onClick={close}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="术语表"
+        className="flex max-h-[calc(100dvh-1.5rem)] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl sm:max-h-[calc(100dvh-2rem)]"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-border/60 px-4 py-3">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-600">
+              <BookMarked className="size-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+                术语表
+                <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
+                  {entries.length} 条
+                </span>
+              </p>
+              <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">
+                {bookTitle} · 翻译与校验共用的术语 / 人名译名
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={close}
+            aria-disabled={saving || undefined}
+            aria-label="关闭术语表"
+            title="关闭（Esc）"
+            className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-border/80 bg-card/70 text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground aria-disabled:cursor-not-allowed aria-disabled:bg-muted/40 aria-disabled:text-muted-foreground"
+          >
+            <X className="size-4" />
+          </button>
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/50 bg-muted/20 px-4 py-2">
+          <p className="text-[11px] text-muted-foreground">
+            {loading
+              ? "正在读取术语表…"
+              : dirty
+                ? "有未保存的修改"
+                : "修改后点击「保存术语表」写入 glossary.json"}
+          </p>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={reload}
+              aria-disabled={saving || loading || undefined}
+              aria-label="重新加载术语表"
+              title="重新加载术语表"
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border/80 bg-card px-2.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground aria-disabled:cursor-not-allowed aria-disabled:bg-muted/40 aria-disabled:text-muted-foreground"
+            >
+              <RefreshCw className={cn("size-3", loading && "animate-spin")} />
+              重新加载
+            </button>
+            <button
+              type="button"
+              onClick={addEntry}
+              aria-disabled={saving || loading || undefined}
+              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-3 text-[11px] font-medium text-emerald-700 transition-colors hover:border-emerald-300 hover:bg-emerald-100/80 aria-disabled:cursor-not-allowed aria-disabled:border-border aria-disabled:bg-muted/40 aria-disabled:text-muted-foreground"
+            >
+              <Plus className="size-3" />
+              添加词条
+            </button>
+          </div>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto bg-muted/10 px-4 py-3">
+          {loading && !loaded ? (
+            <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border/70 bg-card/60 px-4 py-10 text-center text-xs text-muted-foreground">
+              <Loader2 className="size-5 animate-spin text-emerald-600" />
+              正在加载术语表…
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {error ? (
+                <div className="flex items-start gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                  <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                  <span className="min-w-0 flex-1 break-words">{error}</span>
+                </div>
+              ) : null}
+              {notice ? (
+                <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-800">
+                  <Check className="size-3.5 shrink-0" />
+                  <span className="min-w-0 flex-1 break-words">{notice}</span>
+                </div>
+              ) : null}
+              {!loaded && error ? (
+                <div className="flex justify-center pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void fetchGlossary()}
+                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border/80 bg-card px-3 text-[11px] font-medium text-foreground transition-colors hover:border-ring/60 hover:bg-muted"
+                  >
+                    <RefreshCw className="size-3" />
+                    重试
+                  </button>
+                </div>
+              ) : null}
+              {loaded && entries.length === 0 ? (
+                <EmptyState
+                  icon={<BookMarked className="size-5" />}
+                  title="还没有术语"
+                  description="添加重要人名、地名或专业术语及其中文译名，翻译和译文校验会按这里的译名保持一致。"
+                />
+              ) : null}
+              {entries.map((entry, index) => (
+                <div
+                  key={entry.id}
+                  className="rounded-xl border border-border/70 bg-card p-3 shadow-sm"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
+                      #{index + 1}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => removeEntry(entry.id)}
+                      aria-disabled={saving || undefined}
+                      aria-label={`删除术语 ${entry.source.trim() || `#${index + 1}`}`}
+                      title="删除词条"
+                      className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-card px-2.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-destructive/50 hover:text-destructive aria-disabled:cursor-not-allowed aria-disabled:bg-muted/40 aria-disabled:text-muted-foreground"
+                    >
+                      <Trash2 className="size-3" />
+                      删除
+                    </button>
+                  </div>
+                  <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                    <label className="min-w-0 space-y-1">
+                      <span className="block text-[11px] font-medium text-muted-foreground">
+                        原文术语
+                      </span>
+                      <input
+                        type="text"
+                        value={entry.source}
+                        onChange={(event) =>
+                          updateEntry(entry.id, "source", event.target.value)
+                        }
+                        readOnly={saving}
+                        aria-disabled={saving || undefined}
+                        placeholder="例如 Epistemic"
+                        className="h-9 w-full rounded-lg border border-border bg-card px-2.5 text-xs text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus:border-ring focus:ring-2 focus:ring-ring/20 aria-disabled:bg-muted/40"
+                      />
+                    </label>
+                    <label className="min-w-0 space-y-1">
+                      <span className="block text-[11px] font-medium text-muted-foreground">
+                        中文译名
+                      </span>
+                      <input
+                        type="text"
+                        value={entry.target}
+                        onChange={(event) =>
+                          updateEntry(entry.id, "target", event.target.value)
+                        }
+                        readOnly={saving}
+                        aria-disabled={saving || undefined}
+                        placeholder="例如 认识论的"
+                        className="h-9 w-full rounded-lg border border-border bg-card px-2.5 text-xs text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus:border-ring focus:ring-2 focus:ring-ring/20 aria-disabled:bg-muted/40"
+                      />
+                    </label>
+                  </div>
+                  <div className="mt-2 grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,180px)]">
+                    <label className="min-w-0 space-y-1">
+                      <span className="block text-[11px] font-medium text-muted-foreground">
+                        备注（可选）
+                      </span>
+                      <input
+                        type="text"
+                        value={entry.note}
+                        onChange={(event) =>
+                          updateEntry(entry.id, "note", event.target.value)
+                        }
+                        readOnly={saving}
+                        aria-disabled={saving || undefined}
+                        placeholder="译名说明、首次出现章节等"
+                        className="h-9 w-full rounded-lg border border-border bg-card px-2.5 text-xs text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus:border-ring focus:ring-2 focus:ring-ring/20 aria-disabled:bg-muted/40"
+                      />
+                    </label>
+                    <label className="min-w-0 space-y-1">
+                      <span className="block text-[11px] font-medium text-muted-foreground">
+                        分类（可选）
+                      </span>
+                      <input
+                        type="text"
+                        value={entry.category}
+                        onChange={(event) =>
+                          updateEntry(entry.id, "category", event.target.value)
+                        }
+                        readOnly={saving}
+                        aria-disabled={saving || undefined}
+                        placeholder="人物 / 术语 / 地名"
+                        className="h-9 w-full rounded-lg border border-border bg-card px-2.5 text-xs text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus:border-ring focus:ring-2 focus:ring-ring/20 aria-disabled:bg-muted/40"
+                      />
+                    </label>
+                  </div>
+                </div>
+              ))}
+              <div ref={listEndRef} />
+            </div>
+          )}
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 bg-card px-4 py-3">
+          <p className="text-[11px] text-muted-foreground">
+            {loaded
+              ? `${entries.filter((entry) => entry.source.trim() || entry.target.trim()).length} 条有效术语`
+              : "尚未加载"}
+            {dirty ? " · 未保存" : ""}
+          </p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={close}
+              aria-disabled={saving || undefined}
+              className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-border/80 bg-card px-3.5 text-xs font-medium text-foreground transition-colors hover:border-ring/60 hover:bg-muted aria-disabled:cursor-not-allowed aria-disabled:bg-muted/40 aria-disabled:text-muted-foreground"
+            >
+              关闭
+            </button>
+            <button
+              type="button"
+              onClick={() => void save()}
+              aria-disabled={saving || loading || !loaded || !dirty || undefined}
+              className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-emerald-600 bg-emerald-600 px-4 text-xs font-medium text-white transition-colors hover:border-emerald-700 hover:bg-emerald-700 aria-disabled:cursor-not-allowed aria-disabled:border-border aria-disabled:bg-muted/50 aria-disabled:text-muted-foreground"
+            >
+              {saving ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Save className="size-3.5" />
+              )}
+              {saving ? "保存中…" : "保存术语表"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /* Main app                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -542,6 +1008,8 @@ export default function ShuyiApp() {
   const [dragActive, setDragActive] = useState(false);
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
   const [mcpDialogOpen, setMcpDialogOpen] = useState(false);
+  const [glossaryBookId, setGlossaryBookId] = useState<string | null>(null);
+  const [glossaryCounts, setGlossaryCounts] = useState<Record<string, number>>({});
   const [origin, setOrigin] = useState("");
   const [copiedMcp, setCopiedMcp] = useState(false);
   const uploadInputRef = useRef<HTMLInputElement>(null);
@@ -1186,6 +1654,19 @@ export default function ShuyiApp() {
   const bookById = useMemo(
     () => new Map(books.map((book) => [book.id, book])),
     [books],
+  );
+
+  const openGlossary = useCallback((bookId: string) => {
+    setGlossaryBookId(bookId);
+  }, []);
+  const closeGlossary = useCallback(() => {
+    setGlossaryBookId(null);
+  }, []);
+  const handleGlossaryCountChange = useCallback(
+    (bookId: string, count: number) => {
+      setGlossaryCounts((prev) => ({ ...prev, [bookId]: count }));
+    },
+    [],
   );
 
   const translationJobs = useMemo(() => {
@@ -2932,6 +3413,23 @@ export default function ShuyiApp() {
                   </a>
                 </>
               ) : null}
+              {activeBook ? (
+                <button
+                  type="button"
+                  onClick={() => openGlossary(activeBook.id)}
+                  aria-label="打开术语表"
+                  title="查看 / 编辑本书术语表"
+                  className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-border/80 bg-card/60 px-2.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-ring/60 hover:text-foreground"
+                >
+                  <BookMarked className="size-3 text-emerald-600" />
+                  术语表
+                  {glossaryCounts[activeBook.id] != null ? (
+                    <span className="rounded-full bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700">
+                      {glossaryCounts[activeBook.id]}
+                    </span>
+                  ) : null}
+                </button>
+              ) : null}
               {activeFile || activePdf || readerFullscreen ? (
                 <button
                   type="button"
@@ -3145,6 +3643,23 @@ export default function ShuyiApp() {
                         翻译为中文
                       </HaloButton>
                     )
+                  ) : null}
+                  {detailBook ? (
+                    <button
+                      type="button"
+                      onClick={() => openGlossary(detailBook.id)}
+                      aria-label="打开术语表"
+                      title="查看 / 编辑本书术语表"
+                      className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-border/80 bg-card/70 px-3.5 text-xs font-medium text-foreground transition-colors hover:border-ring/60 hover:bg-muted"
+                    >
+                      <BookMarked className="size-3.5 text-emerald-600" />
+                      术语表
+                      {glossaryCounts[detailBook.id] != null ? (
+                        <span className="rounded-full bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700">
+                          {glossaryCounts[detailBook.id]}
+                        </span>
+                      ) : null}
+                    </button>
                   ) : null}
                   {detailUpload ? (
                     <>
@@ -3546,6 +4061,21 @@ export default function ShuyiApp() {
             </p>
           </div>
         </div>
+      ) : null}
+
+      {/* Glossary dialog */}
+      {glossaryBookId ? (
+        <GlossaryDialog
+          key={glossaryBookId}
+          bookId={glossaryBookId}
+          bookTitle={
+            bookById.get(glossaryBookId)?.titleZh ||
+            bookById.get(glossaryBookId)?.title ||
+            glossaryBookId
+          }
+          onClose={closeGlossary}
+          onCountChange={handleGlossaryCountChange}
+        />
       ) : null}
     </div>
   );

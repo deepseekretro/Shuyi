@@ -315,13 +315,28 @@ const TOOLS = [
   {
     name: "verify_translation",
     description:
-      "Server-side end-to-end verification of a translated book: checks status=done, pendingChapters, tocTranslationRequired, titleZh/authorZh translation, pendingImages, non-Chinese chapter titles, PDF block counts (against layout.json), missing/out-of-order image placeholders, translated.pdf presence/size, and README.md/toc.md. Returns { ok, issues, warnings, ... } and works fully over MCP for remote servers.",
+      "Server-side end-to-end verification of a translated book. Hard checks (issues): status=done, pendingChapters, tocTranslationRequired, titleZh/authorZh translation, pendingImages, non-Chinese chapter titles, PDF block counts vs layout.json, missing image placeholders, translated.pdf presence/size, and README.md/toc.md. Content-quality checks (warnings, never flip ok unless strict=true): per-chapter source/translation character coverage, CJK ratio / untranslated detection, Markdown heading/paragraph structure drift (PDF keeps hard block counts), missing Arabic numbers/percentages/years after normalization, missing glossary targets for source terms present in the source chapter, and image placeholder order. Returns existing fields plus quality, contentChecks (paged chapters with offset/limit), suspiciousChapters, missingNumbers and glossaryInconsistencies; works fully over remote MCP.",
     inputSchema: {
       type: "object",
       properties: {
         bookId: {
           type: "string",
           description: "Book id (upload id).",
+        },
+        strict: {
+          type: "boolean",
+          description:
+            "When true, warnings also fail the verification (ok=false). Default false: warnings are reported but do not change ok.",
+        },
+        offset: {
+          type: "integer",
+          description:
+            "Offset for contentChecks.chapters and pagination (default 0). Summary fields always cover all checked chapters.",
+        },
+        limit: {
+          type: "integer",
+          description:
+            "Maximum per-chapter stats returned in contentChecks.chapters (default 100, max 500).",
         },
       },
       required: ["bookId"],
@@ -1121,7 +1136,11 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
     case "verify_translation": {
       const bookId = String(args.bookId ?? "").trim();
       if (!bookId) return textContent("Error: 'bookId' is required", true);
-      const result = await verifyBookTranslation(bookId);
+      const result = await verifyBookTranslation(bookId, {
+        strict: args.strict === true,
+        ...(typeof args.offset === "number" ? { offset: args.offset } : {}),
+        ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+      });
       return textContent(JSON.stringify(result, null, 2));
     }
 
