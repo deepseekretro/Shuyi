@@ -32,6 +32,8 @@ import {
   verifyBookTranslation,
   type GlossaryInputEntry,
 } from "@/lib/translations";
+import { describeBookExport } from "@/lib/export";
+import { describeBackup } from "@/lib/backup";
 
 export const prerender = false;
 
@@ -602,6 +604,40 @@ const TOOLS = [
         },
       },
       required: ["bookId"],
+    },
+  },
+  {
+    name: "export_book",
+    description:
+      "Get export metadata and download URLs for a translated book: merged Markdown (?format=md), structured JSON (?format=json) and a portable ZIP bundle (?format=zip, including chapters, source, images, translated.pdf, glossary and reading progress when present). Download the URLs over HTTP; no file content is returned over MCP.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
+        },
+        format: {
+          type: "string",
+          enum: ["md", "json", "zip"],
+          description: "Optional preferred format to highlight in the response (all three URLs are always returned).",
+        },
+      },
+      required: ["bookId"],
+    },
+  },
+  {
+    name: "create_backup",
+    description:
+      "Get a download URL and summary for a full ZIP backup of the Shuyi workspace (manifest.json + translations/**; pass includeUploads: true to also include uploads/** and uploads.json metadata). The ZIP is downloaded over HTTP; restore is manual.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        includeUploads: {
+          type: "boolean",
+          description: "Also include uploads/** and uploads.json metadata in the ZIP (default false).",
+        },
+      },
     },
   },
 ];
@@ -1295,6 +1331,49 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
       );
     }
 
+    case "export_book": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const rawFormat = typeof args.format === "string" ? args.format.trim().toLowerCase() : "";
+      const selected = rawFormat === "markdown" ? "md" : rawFormat || undefined;
+      if (selected && selected !== "md" && selected !== "json" && selected !== "zip") {
+        return textContent("Error: unsupported format; use md, json or zip", true);
+      }
+      const info = await describeBookExport(bookId, publicBaseUrl(request));
+      return textContent(
+        JSON.stringify(
+          {
+            ...info,
+            ...(selected ? { selected } : {}),
+            mcp_endpoint: `${publicBaseUrl(request)}/api/mcp`,
+          },
+          null,
+          2,
+        ),
+      );
+    }
+
+    case "create_backup": {
+      const includeUploads =
+        args.includeUploads === true ||
+        args.includeUploads === "true" ||
+        args.includeUploads === 1;
+      const info = await describeBackup({
+        includeUploads,
+        baseUrl: publicBaseUrl(request),
+      });
+      return textContent(
+        JSON.stringify(
+          {
+            ...info,
+            mcp_endpoint: `${publicBaseUrl(request)}/api/mcp`,
+          },
+          null,
+          2,
+        ),
+      );
+    }
+
     default:
       return textContent(`Error: unknown tool: ${name}`, true);
   }
@@ -1321,7 +1400,7 @@ async function handleRpc(message: any, request: Request): Promise<unknown | null
       capabilities: { tools: { listChanged: false } },
       serverInfo: SERVER_INFO,
       instructions:
-        "Shuyi (书译) MCP server. Use upload_file to store a file, list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters. Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations, glossary.json holds the shared terminology). Large list responses (list_uploads, list_virtual_files, get_translation_job, list_book_images) are paginated: pass offset/limit and follow nextOffset while hasMore is true. Long files should be read in chunks with read_virtual_file's offset + max_chars; responses include totalChars, truncated, hasMore and nextOffset. For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': call get_glossary before translating and follow its source→target terminology consistently, record important new names/terms with update_glossary so parallel sub-agents share them, read source chapters with read_virtual_file (reading subsequent chunks via offset until nextOffset is null), translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For very long chapters whose full payload is too large, use save_translation_chapter_chunk with chunk_index/total_chunks instead; partial chunks do not count as translated until all chunks arrive and the final chunk finalizes exactly like save_translation_chapter. For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. For PDF books, the wrapper persists PDF layout blocks (layout.json) and rebuilds a layout-preserving translated.pdf after chapter saves; keep the same paragraph/heading count and order as the source chapter, or call save_pdf_page_translation with { bookId, page?, blocks: [{ blockId, text }] } (block ids such as p1-b0 from get_translation_job.pdf.pages) to place translations precisely. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one sub-agent per suggested part, each translating only its assigned chapters via read_virtual_file + save_translation_chapter), then merge titles/images and verify. Use plan_translation for a server-side pending-chapter plan with block/image counts, glossary guidance and dispatch instructions, get_pdf_chapter_blocks for per-chapter PDF block counts, and verify_translation for server-side end-to-end verification (status, pending chapters/images, titles, PDF blocks, image placeholders, translated.pdf, README.md/toc.md). API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64).",
+        "Shuyi (书译) MCP server. Use upload_file to store a file, list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters. Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations, glossary.json holds the shared terminology). Large list responses (list_uploads, list_virtual_files, get_translation_job, list_book_images) are paginated: pass offset/limit and follow nextOffset while hasMore is true. Long files should be read in chunks with read_virtual_file's offset + max_chars; responses include totalChars, truncated, hasMore and nextOffset. For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': call get_glossary before translating and follow its source→target terminology consistently, record important new names/terms with update_glossary so parallel sub-agents share them, read source chapters with read_virtual_file (reading subsequent chunks via offset until nextOffset is null), translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For very long chapters whose full payload is too large, use save_translation_chapter_chunk with chunk_index/total_chunks instead; partial chunks do not count as translated until all chunks arrive and the final chunk finalizes exactly like save_translation_chapter. For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. For PDF books, the wrapper persists PDF layout blocks (layout.json) and rebuilds a layout-preserving translated.pdf after chapter saves; keep the same paragraph/heading count and order as the source chapter, or call save_pdf_page_translation with { bookId, page?, blocks: [{ blockId, text }] } (block ids such as p1-b0 from get_translation_job.pdf.pages) to place translations precisely. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one sub-agent per suggested part, each translating only its assigned chapters via read_virtual_file + save_translation_chapter), then merge titles/images and verify. Use plan_translation for a server-side pending-chapter plan with block/image counts, glossary guidance and dispatch instructions, get_pdf_chapter_blocks for per-chapter PDF block counts, and verify_translation for server-side end-to-end verification (status, pending chapters/images, titles, PDF blocks, image placeholders, translated.pdf, README.md/toc.md). Use export_book to get Markdown/JSON/ZIP download URLs for a book, and create_backup to get a full workspace backup ZIP download URL. API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64).",
     });
   }
 
