@@ -29,7 +29,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3
 - `GET /api/uploads/[id-or-storedName]`：读取 / 下载文件（`?download=1` 强制附件下载）
 - `DELETE /api/uploads/[id-or-storedName]`：删除上传文件
 
-默认单文件上限 50 MB，可通过 `LIBREGET_MAX_UPLOAD_BYTES` 调整；上传目录可通过 `LIBREGET_UPLOAD_DIR` 调整。
+默认单文件上限 1 GB，可通过 `LIBREGET_MAX_UPLOAD_BYTES` 调整；上传目录可通过 `LIBREGET_UPLOAD_DIR` 调整。
 
 ## 书籍翻译与虚拟目录
 

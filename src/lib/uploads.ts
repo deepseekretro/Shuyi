@@ -10,7 +10,14 @@ const execFileAsync = promisify(execFile);
 export const UPLOADS_DIR =
   process.env.LIBREGET_UPLOAD_DIR || path.resolve(process.cwd(), "uploads");
 
-export const MAX_UPLOAD_BYTES = Number(process.env.LIBREGET_MAX_UPLOAD_BYTES) || 50 * 1024 * 1024;
+export const MAX_UPLOAD_BYTES = Number(process.env.LIBREGET_MAX_UPLOAD_BYTES) || 1024 * 1024 * 1024;
+
+export function formatUploadLimit(bytes = MAX_UPLOAD_BYTES): string {
+  if (bytes >= 1024 * 1024 * 1024 && bytes % (1024 * 1024 * 1024) === 0) {
+    return `${bytes / (1024 * 1024 * 1024)} GB`;
+  }
+  return `${Math.round(bytes / 1024 / 1024)} MB`;
+}
 
 export const DEFAULT_TEXT_MAX_CHARS = 60000;
 
@@ -214,7 +221,7 @@ export async function saveUpload(input: {
     throw new Error("Uploaded file is empty");
   }
   if (data.length > MAX_UPLOAD_BYTES) {
-    throw new Error(`File too large: max ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB`);
+    throw new Error(`File too large: max ${formatUploadLimit()}`);
   }
   await ensureUploadsDir();
   const id = input.id || randomUUID().replace(/-/g, "").slice(0, 12);

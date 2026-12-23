@@ -3330,7 +3330,7 @@ export default function ShuyiApp() {
                     : "拖拽文件到这里，或点击选择文件"}
                 </p>
                 <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
-                  支持文本、Markdown、JSON、CSV、EPUB、PDF、MOBI、AZW3、DOCX、图片等格式，单文件上限 50 MB
+                  支持文本、Markdown、JSON、CSV、EPUB、PDF、MOBI、AZW3、DOCX、图片等格式，单文件上限 1 GB
                 </p>
               </div>
               <HaloButton

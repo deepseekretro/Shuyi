@@ -2,6 +2,7 @@ import type { APIRoute } from "astro";
 import { translateBook } from "@/lib/translations";
 import {
   MAX_UPLOAD_BYTES,
+  formatUploadLimit,
   isTranslatableExtension,
   saveUpload,
 } from "@/lib/uploads";
@@ -17,7 +18,7 @@ export const POST: APIRoute = async ({ request }) => {
     const contentLength = Number(request.headers.get("content-length") || 0);
     if (contentLength > MAX_UPLOAD_BYTES + 1024 * 1024) {
       return errorResponse(
-        `File too large: max ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB`,
+        `File too large: max ${formatUploadLimit()}`,
         413,
       );
     }
@@ -71,7 +72,7 @@ export const POST: APIRoute = async ({ request }) => {
     }
     if (data.length > MAX_UPLOAD_BYTES) {
       return errorResponse(
-        `File too large: max ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB`,
+        `File too large: max ${formatUploadLimit()}`,
         413,
       );
     }
