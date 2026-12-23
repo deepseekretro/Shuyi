@@ -1292,6 +1292,239 @@ async function extractBook(
 }
 
 /* ------------------------------------------------------------------ */
+/* Per-book glossary                                                   */
+/* ------------------------------------------------------------------ */
+
+export interface GlossaryEntry {
+  source: string;
+  target: string;
+  note?: string;
+  category?: string;
+}
+
+export interface BookGlossary {
+  version: 1;
+  entries: GlossaryEntry[];
+  updatedAt?: string;
+}
+
+function glossaryPath(bookId: string): string {
+  return path.join(bookDir(bookId), "glossary.json");
+}
+
+function glossaryKey(source: string): string {
+  return source.trim().toLowerCase();
+}
+
+async function readBookGlossary(
+  bookId: string,
+): Promise<{ glossary: BookGlossary; exists: boolean }> {
+  try {
+    const raw = await fs.readFile(glossaryPath(bookId), "utf8");
+    const parsed = JSON.parse(raw) as Partial<BookGlossary>;
+    const entries = new Map<string, GlossaryEntry>();
+    for (const item of Array.isArray(parsed?.entries) ? parsed.entries : []) {
+      const source = String(item?.source ?? "").trim();
+      const target = String(item?.target ?? "").trim();
+      if (!source || !target) continue;
+      const note = typeof item?.note === "string" ? item.note.trim() : "";
+      const category = typeof item?.category === "string" ? item.category.trim() : "";
+      entries.set(glossaryKey(source), {
+        source,
+        target,
+        ...(note ? { note } : {}),
+        ...(category ? { category } : {}),
+      });
+    }
+    const updatedAt =
+      typeof parsed?.updatedAt === "string" && parsed.updatedAt ? parsed.updatedAt : undefined;
+    return {
+      glossary: {
+        version: 1,
+        entries: Array.from(entries.values()),
+        ...(updatedAt ? { updatedAt } : {}),
+      },
+      exists: true,
+    };
+  } catch {
+    return { glossary: { version: 1, entries: [] }, exists: false };
+  }
+}
+
+export async function getBookGlossary(bookIdInput: string): Promise<{
+  bookId: string;
+  path: string;
+  exists: boolean;
+  version: 1;
+  entries: GlossaryEntry[];
+  count: number;
+  updatedAt?: string;
+}> {
+  const bookId = validateBookId(String(bookIdInput || "").trim());
+  const book = await readBookRecord(bookId);
+  if (!book) throw new Error("Book not found");
+  const { glossary, exists } = await readBookGlossary(bookId);
+  return {
+    bookId,
+    path: `/library/${bookId}/glossary.json`,
+    exists,
+    version: 1,
+    entries: glossary.entries,
+    count: glossary.entries.length,
+    ...(glossary.updatedAt ? { updatedAt: glossary.updatedAt } : {}),
+  };
+}
+
+export interface GlossaryInputEntry {
+  source?: unknown;
+  target?: unknown;
+  note?: unknown;
+  category?: unknown;
+  remove?: boolean;
+}
+
+export interface UpdateBookGlossaryInput {
+  bookId: string;
+  entries?: GlossaryInputEntry[];
+  remove?: unknown[];
+  replace?: boolean;
+}
+
+export async function updateBookGlossary(input: UpdateBookGlossaryInput): Promise<{
+  bookId: string;
+  path: string;
+  version: 1;
+  entries: GlossaryEntry[];
+  count: number;
+  added: number;
+  updated: number;
+  removed: number;
+  unchanged: number;
+  replaced: boolean;
+  updatedAt: string;
+}> {
+  const bookId = validateBookId(String(input.bookId || "").trim());
+  if (input.entries !== undefined && !Array.isArray(input.entries)) {
+    throw new Error("'entries' must be an array");
+  }
+  return withBookLock(bookId, async () => {
+    if (cancelledBookIds.has(bookId)) throw new Error("Book was deleted");
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+
+    const removals = new Set<string>();
+    const rawEntries = Array.isArray(input.entries) ? input.entries : [];
+    const removalsInput = Array.isArray(input.remove) ? input.remove : [];
+    for (const item of removalsInput) {
+      const source = String(item ?? "").trim();
+      if (!source) throw new Error("'remove' entries must be non-empty source terms");
+      removals.add(glossaryKey(source));
+    }
+
+    const upserts = new Map<string, GlossaryEntry>();
+    for (let i = 0; i < rawEntries.length; i += 1) {
+      const entry = rawEntries[i];
+      const source = String(entry?.source ?? "").trim();
+      if (!source) throw new Error(`entries[${i}].source is required and must be non-empty`);
+      if (entry?.remove === true) {
+        removals.add(glossaryKey(source));
+        continue;
+      }
+      const target = String(entry?.target ?? "").trim();
+      if (!target) {
+        throw new Error(`entries[${i}].target is required and must be non-empty for "${source}"`);
+      }
+      const note = typeof entry?.note === "string" ? entry.note.trim() : "";
+      const category = typeof entry?.category === "string" ? entry.category.trim() : "";
+      upserts.set(glossaryKey(source), {
+        source,
+        target,
+        ...(note ? { note } : {}),
+        ...(category ? { category } : {}),
+      });
+    }
+
+    const previous = (await readBookGlossary(bookId)).glossary.entries;
+    const replaced = input.replace === true;
+    const nextEntries = new Map<string, GlossaryEntry>();
+    let added = 0;
+    let updated = 0;
+    let removed = 0;
+    let unchanged = 0;
+
+    if (replaced) {
+      const previousByKey = new Map(previous.map((entry) => [glossaryKey(entry.source), entry]));
+      const nextKeys = new Set<string>();
+      for (const entry of upserts.values()) {
+        if (removals.has(glossaryKey(entry.source))) continue;
+        const key = glossaryKey(entry.source);
+        nextEntries.set(key, entry);
+        nextKeys.add(key);
+        const existing = previousByKey.get(key);
+        if (!existing) {
+          added += 1;
+        } else if (
+          existing.source === entry.source &&
+          existing.target === entry.target &&
+          (existing.note ?? "") === (entry.note ?? "") &&
+          (existing.category ?? "") === (entry.category ?? "")
+        ) {
+          unchanged += 1;
+        } else {
+          updated += 1;
+        }
+      }
+      for (const key of previousByKey.keys()) {
+        if (!nextKeys.has(key)) removed += 1;
+      }
+    } else {
+      for (const entry of previous) {
+        nextEntries.set(glossaryKey(entry.source), entry);
+      }
+      for (const key of removals) {
+        if (nextEntries.delete(key)) removed += 1;
+      }
+      for (const [key, entry] of upserts) {
+        const existing = nextEntries.get(key);
+        if (!existing) {
+          nextEntries.set(key, entry);
+          added += 1;
+          continue;
+        }
+        const same =
+          existing.source === entry.source &&
+          existing.target === entry.target &&
+          (existing.note ?? "") === (entry.note ?? "") &&
+          (existing.category ?? "") === (entry.category ?? "");
+        if (same) {
+          unchanged += 1;
+          continue;
+        }
+        nextEntries.set(key, entry);
+        updated += 1;
+      }
+    }
+
+    const entries = Array.from(nextEntries.values());
+    const updatedAt = new Date().toISOString();
+    await writeJson(glossaryPath(bookId), { version: 1, entries, updatedAt } satisfies BookGlossary);
+    return {
+      bookId,
+      path: `/library/${bookId}/glossary.json`,
+      version: 1,
+      entries,
+      count: entries.length,
+      added,
+      updated,
+      removed,
+      unchanged,
+      replaced,
+      updatedAt,
+    };
+  });
+}
+
+/* ------------------------------------------------------------------ */
 /* PDF layout-preserving translation helpers                           */
 /* ------------------------------------------------------------------ */
 
@@ -1656,7 +1889,12 @@ function buildTranslationPrompt(
   book: BookRecord,
   imageCount: number,
   pendingImageCount = imageCount,
+  glossary: GlossaryEntry[] = [],
 ): string {
+  const glossaryPreview = glossary
+    .slice(0, 60)
+    .map((entry) => `${entry.source}=${entry.target}`)
+    .join("；");
   const lines = [
     `你是专业图书译者。请把《${book.title}》完整翻译为简体中文。`,
     `- bookId：${book.id}`,
@@ -1664,6 +1902,7 @@ function buildTranslationPrompt(
     `- 章节数：${book.chapters.length}${imageCount > 0 ? `；插图数：${imageCount}（待处理 ${pendingImageCount}）` : ""}`,
     `- 原文路径：/library/${book.id}/source/{四位章节号}.md`,
     `- 译文保存路径：/library/${book.id}/chapters/{四位章节号}.md`,
+    `- 术语表：/library/${book.id}/glossary.json（当前 ${glossary.length} 条，调用 get_glossary 查看全部）`,
     ...(imageCount > 0 ? [`- 插图路径：/library/${book.id}/images/{文件名}`] : []),
     ...(book.sourceType === "pdf"
       ? [
@@ -1676,10 +1915,13 @@ function buildTranslationPrompt(
   ];
   let step = 1;
   lines.push(
-    `${step++}. 逐章完整翻译为自然流畅的简体中文，不漏译、不概括、不添加原文没有的内容；保留 Markdown 标题、段落、列表、引用、表格等结构。`,
+    `${step++}. 逐章完整翻译为自然流畅的简体中文，不漏译、不概括、不添加原文没有的内容；保留 Markdown 标题、段落、列表、引用、表格等结构。读取原文用 read_virtual_file，若返回 hasMore/nextOffset，用 offset 继续读取直到 nextOffset 为 null，避免只翻译截断后的片段。`,
   );
   lines.push(
     `${step++}. 并行翻译：章节较多时（例如超过 6 章或总字数超过 6 万），先调用 plan_translation 获取分段建议（parts），然后自动并行派遣多个子 Agent（每个分段一个子 Agent，同时处理多个分段），让每个子 Agent 通过同一套 MCP 工具 read_virtual_file 读取自己负责的章节、翻译并调用 save_translation_chapter 保存；子 Agent 之间不要重复处理同一章，全部完成后由主 Agent 统一处理书名/作者/目录标题、插图与 verify_translation。服务端按书籍加锁串行落盘，并发保存是安全的；PDF 书籍在 LIBREGET_DEFER_PDF_REBUILD=true 时全部保存完成后调用 rebuild_translated_pdf 统一重建。`,
+  );
+  lines.push(
+    `${step++}. 术语表：翻译前调用 get_glossary 获取本书共享术语表，并严格遵循其中人名、地名与专有名词的译名（并行子 Agent 共享同一术语表）。${glossary.length > 0 ? `当前已有 ${glossary.length} 条${glossaryPreview ? `：${glossaryPreview}${glossary.length > 60 ? "…（其余见 get_glossary）" : ""}` : ""}。` : "当前为空。"}翻译中发现重要人名、地名、术语时，调用 update_glossary 增量添加 { source, target, category?, note? }，供其他并行子 Agent 复用；不要随意改写或删除已有约定译名。`,
   );
   lines.push(
     `${step++}. 保留图片占位：原文中的 \`![说明](../images/xxx.jpg)\` 行必须保留在译文中，可翻译说明文字，但图片路径 \`../images/xxx.jpg\` 不得修改、删除或编造；没有图片的章节不要新增图片。`,
@@ -1698,7 +1940,7 @@ function buildTranslationPrompt(
     `${step++}. 翻译书名、作者与目录：调用 save_translation_chapter 时必须传入该章的简体中文标题 \`title\`；全书章节保存后调用 update_translation_titles，传入中文书名 \`titleZh\`、中文作者名 \`authorZh\` 与全部章节中文标题 \`titles\`，确保 toc.md、README.md、界面书卡、作者和目录全部为中文（外文作者名请按通行译名翻译为简体中文）。`,
   );
   lines.push(
-    `${step++}. 通过 MCP 工具 save_translation_chapter 逐章保存译文；完成后调用 get_translation_job 检查 pendingChapters 为空、tocTranslationRequired 为 false${imageCount > 0 ? "、pendingImages 为空" : ""}${book.sourceType === "pdf" ? "、translatedPdfFile 已生成" : ""}。`,
+    `${step++}. 通过 MCP 工具 save_translation_chapter 逐章保存译文（传 bookId、chapter、title、content）；仅当单章极长、一次提交载荷过大时，改用 save_translation_chapter_chunk 分块保存：按 chunk_index（从 0 开始）顺序提交 content 与 total_chunks（首块需带 title），最后一块到齐后服务端会用相同逻辑合并保存，重发同一块会覆盖，reset:true + chunk_index:0 可重新开始；普通章节不要分块。完成后调用 get_translation_job 检查 pendingChapters 为空、tocTranslationRequired 为 false${imageCount > 0 ? "、pendingImages 为空" : ""}${book.sourceType === "pdf" ? "、translatedPdfFile 已生成" : ""}。`,
   );
   lines.push(
     `${step++}. 书名原文：${book.title}${book.titleZh && book.titleZh !== book.title ? `；当前中文书名：${book.titleZh}` : ""}${book.author ? `；作者原文：${book.author}${book.authorZh ? `；当前中文作者：${book.authorZh}` : ""}` : ""}。`,
@@ -1706,12 +1948,13 @@ function buildTranslationPrompt(
   return lines.join("\n");
 }
 
-function translationRequestPayload(
+async function translationRequestPayload(
   book: BookRecord,
   batch: number[],
   imageCount = 0,
   pendingImageCount = imageCount,
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
+  const { glossary } = await readBookGlossary(book.id);
   return {
     bookId: book.id,
     uploadId: book.uploadId,
@@ -1733,12 +1976,15 @@ function translationRequestPayload(
     batchChapters: batchChapterPayload(book, batch),
     sourceDir: `/library/${book.id}/source`,
     tocPath: `/library/${book.id}/toc.md`,
+    glossaryPath: `/library/${book.id}/glossary.json`,
+    glossaryCount: glossary.entries.length,
+    glossaryEntries: glossary.entries,
     mcpEndpoint: "/api/mcp",
     localMcpEndpoint: "http://127.0.0.1:4321/api/mcp",
     tocTranslationRequired: true,
     instructions:
-      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (no OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout/style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text with mark_skipped: true. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one per suggested part), each translating its assigned chapters over MCP with read_virtual_file and save_translation_chapter; then merge titles/images and run verify_translation. For PDF books, keep the original paragraph/heading count and order in each chapter so the wrapper can map translations back onto the original PDF layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from get_translation_job.pdf.pages or /library/<bookId>/layout.json.",
-    prompt: buildTranslationPrompt(book, imageCount, pendingImageCount),
+      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Call get_glossary before translating and follow the shared glossary terminology/names consistently; when you discover important names or terms, save them with update_glossary so parallel sub-agents share them. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (no OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout/style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text with mark_skipped: true. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one per suggested part), each translating its assigned chapters over MCP with read_virtual_file and save_translation_chapter; then merge titles/images and run verify_translation. For very long chapters whose full payload is too large, save with save_translation_chapter_chunk (chunk_index, total_chunks) instead of one huge save_translation_chapter call. Large MCP list/file responses are paginated (offset/limit, nextOffset/hasMore); use get_translation_job with offset/limit for big chapter/image/page lists and read_virtual_file with offset/max_chars to read long chapters in chunks. For PDF books, keep the original paragraph/heading count and order in each chapter so the wrapper can map translations back onto the original PDF layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from get_translation_job.pdf.pages or /library/<bookId>/layout.json.",
+    prompt: buildTranslationPrompt(book, imageCount, pendingImageCount, glossary.entries),
   };
 }
 
@@ -1765,7 +2011,7 @@ async function notifyTranslationBatch(
   const pendingImageCount = images.filter((image) => !image.translated && !image.skipped).length;
   return notifyWebhook(
     "book.translate_requested",
-    translationRequestPayload(book, batch, images.length, pendingImageCount),
+    await translationRequestPayload(book, batch, images.length, pendingImageCount),
   );
 }
 
@@ -1787,6 +2033,66 @@ export interface SaveTranslationChapterInput {
   content: string;
 }
 
+function resolveBookChapter(book: BookRecord, rawInput: number | string): ChapterRecord {
+  const rawChapter = String(rawInput ?? "").trim();
+  if (!rawChapter) throw new Error("'chapter' is required");
+  const numeric = Number(rawChapter);
+  const chapter = Number.isFinite(numeric)
+    ? book.chapters.find(
+        (c) => c.index === numeric || c.id === rawChapter.padStart(4, "0"),
+      )
+    : book.chapters.find((c) => c.id === rawChapter);
+  if (!chapter) throw new Error(`Chapter not found: ${rawChapter}`);
+  return chapter;
+}
+
+function partialChapterPath(bookId: string, chapterId: string): string {
+  return path.join(bookDir(bookId), "partials", `${chapterId}.json`);
+}
+
+interface PartialChapterState {
+  version: 1;
+  chapterId: string;
+  title?: string;
+  totalChunks: number;
+  chunks: Record<string, string>;
+  updatedAt: string;
+}
+
+async function readPartialChapterState(
+  bookId: string,
+  chapterId: string,
+): Promise<PartialChapterState | null> {
+  try {
+    const raw = await fs.readFile(partialChapterPath(bookId, chapterId), "utf8");
+    const parsed = JSON.parse(raw) as Partial<PartialChapterState>;
+    const totalChunks = Number(parsed?.totalChunks);
+    if (
+      !Number.isInteger(totalChunks) ||
+      totalChunks < 1 ||
+      !parsed?.chunks ||
+      typeof parsed.chunks !== "object"
+    ) {
+      return null;
+    }
+    const chunks: Record<string, string> = {};
+    for (let i = 0; i < totalChunks; i += 1) {
+      const value = (parsed.chunks as Record<string, unknown>)[String(i)];
+      if (typeof value === "string") chunks[String(i)] = value;
+    }
+    return {
+      version: 1,
+      chapterId,
+      title: typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim() : undefined,
+      totalChunks,
+      chunks,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function saveTranslationChapter(
   input: SaveTranslationChapterInput,
 ): Promise<{ book: BookRecord; chapter: ChapterRecord; nextBatch: number[] }> {
@@ -1802,15 +2108,7 @@ async function saveTranslationChapterUnlocked(
   const book = await readBookRecord(bookId);
   if (!book) throw new Error("Book not found");
 
-  const rawChapter = String(input.chapter ?? "").trim();
-  if (!rawChapter) throw new Error("'chapter' is required");
-  const numeric = Number(rawChapter);
-  const chapter = Number.isFinite(numeric)
-    ? book.chapters.find(
-        (c) => c.index === numeric || c.id === rawChapter.padStart(4, "0"),
-      )
-    : book.chapters.find((c) => c.id === rawChapter);
-  if (!chapter) throw new Error(`Chapter not found: ${rawChapter}`);
+  const chapter = resolveBookChapter(book, input.chapter);
 
   const content = String(input.content ?? "").trim();
   if (!content) throw new Error("'content' is required");
@@ -1832,6 +2130,8 @@ async function saveTranslationChapterUnlocked(
   }
   const markdown = finalContent.endsWith("\n") ? finalContent : `${finalContent}\n`;
   await fs.writeFile(path.join(targetDir, chapter.file), markdown, "utf8");
+  // A full-chapter save supersedes any in-progress chunked save for this chapter.
+  await fs.rm(partialChapterPath(bookId, chapter.id), { force: true }).catch(() => undefined);
 
   chapter.title = title;
   chapter.status = "done";
@@ -1934,6 +2234,169 @@ async function saveTranslationChapterUnlocked(
   return { book, chapter, nextBatch };
 }
 
+export interface SaveTranslationChapterChunkInput {
+  bookId: string;
+  chapter: number | string;
+  title?: string;
+  chunkIndex: number;
+  totalChunks: number;
+  content: string;
+  reset?: boolean;
+}
+
+export interface SaveTranslationChapterChunkResult {
+  bookId: string;
+  chapterId: string;
+  chapterIndex: number;
+  title: string;
+  chunkIndex: number;
+  totalChunks: number;
+  receivedChunks: number;
+  receivedChunkIndexes: number[];
+  nextChunkIndex: number | null;
+  completed: boolean;
+  book?: BookRecord;
+  chapter?: ChapterRecord;
+  nextBatch?: number[];
+}
+
+/**
+ * Chunked chapter saving for very long chapters. Partial chunks live under
+ * translations/<bookId>/partials/<chapterId>.json and never touch book.json or
+ * the final chapter file until every chunk has been received; finalization
+ * reuses saveTranslationChapter's exact logic (image placeholders, title,
+ * progress, PDF sync, webhooks).
+ */
+export async function saveTranslationChapterChunk(
+  input: SaveTranslationChapterChunkInput,
+): Promise<SaveTranslationChapterChunkResult> {
+  const bookId = validateBookId(String(input.bookId || "").trim());
+  return withBookLock(bookId, () => saveTranslationChapterChunkUnlocked(input, bookId));
+}
+
+async function saveTranslationChapterChunkUnlocked(
+  input: SaveTranslationChapterChunkInput,
+  bookId: string,
+): Promise<SaveTranslationChapterChunkResult> {
+  if (cancelledBookIds.has(bookId)) throw new Error("Book was deleted");
+  const book = await readBookRecord(bookId);
+  if (!book) throw new Error("Book not found");
+  const chapter = resolveBookChapter(book, input.chapter);
+
+  const totalChunks = Number(input.totalChunks);
+  const chunkIndex = Number(input.chunkIndex);
+  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 1000) {
+    throw new Error("'total_chunks' must be an integer between 1 and 1000");
+  }
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+    throw new Error("'chunk_index' must be an integer between 0 and total_chunks - 1");
+  }
+  if (typeof input.content !== "string" || input.content.length === 0) {
+    throw new Error("'content' is required");
+  }
+
+  const providedTitle = typeof input.title === "string" ? input.title.trim() : "";
+  let state = await readPartialChapterState(bookId, chapter.id);
+  if (input.reset === true) {
+    if (chunkIndex !== 0) {
+      throw new Error("'reset: true' must be used with chunk_index 0");
+    }
+    state = null;
+  } else if (state && state.totalChunks !== totalChunks) {
+    if (chunkIndex === 0) {
+      state = null;
+    } else {
+      throw new Error(
+        `In-progress chunked save for chapter ${chapter.id} has total_chunks=${state.totalChunks}; use the same total_chunks or pass reset: true with chunk_index 0`,
+      );
+    }
+  }
+  if (!state && chunkIndex !== 0) {
+    throw new Error("Chunked save must start with chunk_index 0");
+  }
+  if (state) {
+    let nextMissing = 0;
+    while (nextMissing < state.totalChunks && state.chunks[String(nextMissing)] !== undefined) {
+      nextMissing += 1;
+    }
+    if (chunkIndex > nextMissing) {
+      throw new Error(
+        `Out-of-order chunk_index ${chunkIndex}; next expected chunk_index is ${nextMissing}`,
+      );
+    }
+  }
+
+  const title = providedTitle || state?.title || "";
+  if (!title) {
+    throw new Error(
+      "'title' (Simplified Chinese chapter title) is required on the first chunk",
+    );
+  }
+
+  const chunks: Record<string, string> = { ...(state?.chunks ?? {}) };
+  // Idempotent retries: resending the same chunk_index overwrites that chunk.
+  chunks[String(chunkIndex)] = input.content;
+  const receivedChunkIndexes: number[] = [];
+  for (let i = 0; i < totalChunks; i += 1) {
+    if (typeof chunks[String(i)] === "string") receivedChunkIndexes.push(i);
+  }
+  const nextChunkIndex =
+    receivedChunkIndexes.length === totalChunks
+      ? null
+      : (() => {
+          for (let i = 0; i < totalChunks; i += 1) {
+            if (typeof chunks[String(i)] !== "string") return i;
+          }
+          return null;
+        })();
+  const nextState: PartialChapterState = {
+    version: 1,
+    chapterId: chapter.id,
+    title,
+    totalChunks,
+    chunks,
+    updatedAt: new Date().toISOString(),
+  };
+  await writeJson(partialChapterPath(bookId, chapter.id), nextState);
+
+  if (nextChunkIndex !== null) {
+    return {
+      bookId,
+      chapterId: chapter.id,
+      chapterIndex: chapter.index,
+      title,
+      chunkIndex,
+      totalChunks,
+      receivedChunks: receivedChunkIndexes.length,
+      receivedChunkIndexes,
+      nextChunkIndex,
+      completed: false,
+    };
+  }
+
+  const content = Array.from({ length: totalChunks }, (_, i) => chunks[String(i)] ?? "").join("");
+  const result = await saveTranslationChapterUnlocked(
+    { bookId, chapter: chapter.id, title, content },
+    bookId,
+  );
+  await fs.rm(partialChapterPath(bookId, chapter.id), { force: true }).catch(() => undefined);
+  return {
+    bookId,
+    chapterId: result.chapter.id,
+    chapterIndex: result.chapter.index,
+    title: result.chapter.title,
+    chunkIndex,
+    totalChunks,
+    receivedChunks: totalChunks,
+    receivedChunkIndexes,
+    nextChunkIndex: null,
+    completed: true,
+    book: result.book,
+    chapter: result.chapter,
+    nextBatch: result.nextBatch,
+  };
+}
+
 export interface PdfJobPage {
   page: number;
   blocks: Array<{
@@ -1970,6 +2433,14 @@ export async function getTranslationJob(bookId: string): Promise<{
   titleZhTranslated: boolean;
   authorZhTranslated: boolean;
   tocTranslationRequired: boolean;
+  glossary: {
+    path: string;
+    exists: boolean;
+    version: 1;
+    entries: GlossaryEntry[];
+    count: number;
+    updatedAt?: string;
+  };
   instructions: string;
   prompt: string;
 }> {
@@ -1981,6 +2452,7 @@ export async function getTranslationJob(bookId: string): Promise<{
   }
   const book = await readBookRecord(bookId);
   if (!book) throw new Error("Book not found");
+  const { glossary, exists: glossaryExists } = await readBookGlossary(bookId);
   const batch = book.currentBatch?.length ? book.currentBatch : pickBatch(book);
   const toc = book.chapters.map((chapter) => ({
     index: chapter.index,
@@ -2051,9 +2523,17 @@ export async function getTranslationJob(bookId: string): Promise<{
       !titleZhTranslated ||
       !authorZhTranslated ||
       toc.some((item) => !item.titleTranslated),
+    glossary: {
+      path: `/library/${book.id}/glossary.json`,
+      exists: glossaryExists,
+      version: 1,
+      entries: glossary.entries,
+      count: glossary.entries.length,
+      ...(glossary.updatedAt ? { updatedAt: glossary.updatedAt } : {}),
+    },
     instructions:
-      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (do not use OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout and style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with save_book_image and mark_skipped: true. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one per suggested part), each translating its assigned chapters over MCP with read_virtual_file and save_translation_chapter; then merge titles/images and run verify_translation. For PDF books, keep the original paragraph/heading count and order in each chapter so translations map back onto layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from pdf.pages or /library/<bookId>/layout.json.",
-    prompt: buildTranslationPrompt(book, images.length, pendingImages.length),
+      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Call get_glossary before translating and follow the shared glossary terminology/names consistently; when you discover important names or terms, save them with update_glossary so parallel sub-agents share them. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (do not use OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout and style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with save_book_image and mark_skipped: true. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one per suggested part), each translating its assigned chapters over MCP with read_virtual_file and save_translation_chapter; then merge titles/images and run verify_translation. For very long chapters whose full payload is too large, save with save_translation_chapter_chunk (chunk_index, total_chunks) instead of one huge save_translation_chapter call. Large MCP list/file responses are paginated (offset/limit, nextOffset/hasMore); use get_translation_job with offset/limit for big chapter/image/page lists and read_virtual_file with offset/max_chars to read long chapters in chunks. For PDF books, keep the original paragraph/heading count and order in each chapter so translations map back onto layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from pdf.pages or /library/<bookId>/layout.json.",
+    prompt: buildTranslationPrompt(book, images.length, pendingImages.length, glossary.entries),
   };
 }
 
@@ -2154,6 +2634,7 @@ export async function planBookTranslation(
     pendingChapters: pending,
     pendingImages: job.pendingImages ?? [],
     tocTranslationRequired: job.tocTranslationRequired,
+    glossary: job.glossary,
     ...(book.sourceType === "pdf"
       ? {
           pdf: {
@@ -2169,7 +2650,7 @@ export async function planBookTranslation(
       strategy: "parallel_subagents",
       suggestedSubagents: parts.length,
       instructions:
-        "Automatically dispatch one sub-agent per part in parallel (up to the number of parts). Give each sub-agent the bookId, its assigned chapter indexes/ids and source paths, and instruct it to translate only those chapters over MCP: read_virtual_file on each source path, translate into Simplified Chinese, then save_translation_chapter with the Chinese title. Sub-agents must not overlap chapters. After all sub-agents finish, the main agent updates titleZh/authorZh/all chapter titles with update_translation_titles, handles pendingImages, calls rebuild_translated_pdf when PDF rebuild was deferred, and runs verify_translation.",
+        `Automatically dispatch one sub-agent per part in parallel (up to the number of parts). Give each sub-agent the bookId, its assigned chapter indexes/ids and source paths, and instruct it to translate only those chapters over MCP: call get_glossary to load the shared glossary at ${job.glossary.path} (${job.glossary.count} entries) and follow its terminology consistently, read each source path with read_virtual_file (use offset/max_chars while hasMore is true), translate into Simplified Chinese, save each chapter with save_translation_chapter (or save_translation_chapter_chunk with chunk_index/total_chunks for very long chapters), and save important newly discovered names/terms via update_glossary so parallel sub-agents share them. Sub-agents must not overlap chapters. After all sub-agents finish, the main agent updates titleZh/authorZh/all chapter titles with update_translation_titles, handles pendingImages, calls rebuild_translated_pdf when PDF rebuild was deferred, and runs verify_translation. Large list responses are paginated with offset/limit and hasMore/nextOffset.`,
     },
     ...(options.prompt ? { prompt: job.prompt, instructions: job.instructions } : {}),
   };
@@ -3274,6 +3755,10 @@ export async function listVfs(inputPath = VFS_ROOT): Promise<{
       .access(pdfTranslationsPath(bookId))
       .then(() => true)
       .catch(() => false);
+    const hasGlossary = await fs
+      .access(glossaryPath(bookId))
+      .then(() => true)
+      .catch(() => false);
     const entries: VfsEntry[] = [
       {
         name: "chapters",
@@ -3324,6 +3809,18 @@ export async function listVfs(inputPath = VFS_ROOT): Promise<{
         mime: "application/json; charset=utf-8",
         bookId,
       },
+      ...(hasGlossary
+        ? [
+            {
+              name: "glossary.json",
+              displayName: "术语表.json",
+              path: `${VFS_ROOT}/${bookId}/glossary.json`,
+              type: "file" as const,
+              mime: "application/json; charset=utf-8",
+              bookId,
+            },
+          ]
+        : []),
       ...(book.pdfLayout
         ? [
             {
@@ -3448,7 +3945,7 @@ export async function readVfsFile(inputPath: string): Promise<{
 
   if (
     segments.length === 2 &&
-    ["toc.md", "README.md", "book.json", "layout.json", "pdf-translations.json"].includes(
+    ["toc.md", "README.md", "book.json", "layout.json", "pdf-translations.json", "glossary.json"].includes(
       segments[1],
     )
   ) {
@@ -3460,6 +3957,7 @@ export async function readVfsFile(inputPath: string): Promise<{
       "book.json": "book.json",
       "layout.json": "PDF 版式数据.json",
       "pdf-translations.json": "PDF 译文块.json",
+      "glossary.json": "术语表.json",
     };
     return {
       path: vfsPath,

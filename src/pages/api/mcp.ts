@@ -13,6 +13,7 @@ import {
 } from "@/lib/uploads";
 import {
   deleteBook,
+  getBookGlossary,
   getBookImage,
   getPdfChapterBlocks,
   getTranslationJob,
@@ -24,9 +25,12 @@ import {
   saveBookImage,
   savePdfPageTranslation,
   saveTranslationChapter,
+  saveTranslationChapterChunk,
   translateBook,
+  updateBookGlossary,
   updateBookTitles,
   verifyBookTranslation,
+  type GlossaryInputEntry,
 } from "@/lib/translations";
 
 export const prerender = false;
@@ -78,10 +82,20 @@ const TOOLS = [
   },
   {
     name: "list_uploads",
-    description: "List uploaded files with id, file name, size, MIME type, upload time, and download URL.",
+    description:
+      "List uploaded files with id, file name, size, MIME type, upload time, and download URL. Paginated with offset/limit; response includes total, offset, limit, hasMore and nextOffset.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        offset: {
+          type: "integer",
+          description: "Pagination offset (0-based item index, default 0).",
+        },
+        limit: {
+          type: "integer",
+          description: "Maximum files to return (default 100, max 500).",
+        },
+      },
     },
   },
   {
@@ -120,7 +134,7 @@ const TOOLS = [
   {
     name: "list_virtual_files",
     description:
-      "List the translated-book virtual directory at /library. Returns books as folders, or chapters and markdown files inside a book folder.",
+      "List the translated-book virtual directory at /library. Returns books as folders, or chapters and markdown files inside a book folder. Paginated with offset/limit; response includes total, offset, limit, hasMore and nextOffset — follow nextOffset while hasMore is true for books/chapters with many entries.",
     inputSchema: {
       type: "object",
       properties: {
@@ -128,13 +142,21 @@ const TOOLS = [
           type: "string",
           description: "Virtual path, default /library. Examples: /library, /library/<bookId>, /library/<bookId>/chapters",
         },
+        offset: {
+          type: "integer",
+          description: "Pagination offset (0-based entry index, default 0).",
+        },
+        limit: {
+          type: "integer",
+          description: "Maximum entries to return (default 100, max 500).",
+        },
       },
     },
   },
   {
     name: "read_virtual_file",
     description:
-      "Read a book file from the virtual directory, such as /library/<bookId>/toc.md, the translated Chinese chapter /library/<bookId>/chapters/0001.md, or the original source chapter /library/<bookId>/source/0001.md for translation.",
+      "Read a book file from the virtual directory, such as /library/<bookId>/toc.md, the translated Chinese chapter /library/<bookId>/chapters/0001.md, the original source chapter /library/<bookId>/source/0001.md for translation, or /library/<bookId>/glossary.json. For long files, read in chunks with offset + max_chars; response returns totalChars, truncated, hasMore and nextOffset (pass nextOffset as offset until null).",
     inputSchema: {
       type: "object",
       properties: {
@@ -143,9 +165,13 @@ const TOOLS = [
           description:
             "Virtual file path, e.g. /library/<bookId>/source/0001.md or /library/<bookId>/chapters/0001.md",
         },
+        offset: {
+          type: "integer",
+          description: "Character offset to start reading from (0-based, default 0).",
+        },
         max_chars: {
           type: "integer",
-          description: "Maximum characters to return (default 60000, max 200000).",
+          description: "Maximum characters to return in this chunk (default 60000, max 200000).",
         },
       },
       required: ["path"],
@@ -154,13 +180,108 @@ const TOOLS = [
   {
     name: "get_translation_job",
     description:
-      "Get a book's model-translation job: readiness, image count, pendingImages, ready-to-use translation prompt (including image-placeholder preservation, image-text translation/rebuild rules, and book/chapter title translation rules), progress, pending chapter indexes, current batch, chapter list with sourcePath/sourceTitle/status, and the table-of-contents titles with whether each title / book title has been translated to Chinese. For PDF books it also returns pdf: layout status, pageCount, translatedPdfFile / buildError, and pages with text blocks (blockId like p1-b0, source text, translated status/translation) for use with save_pdf_page_translation.",
+      "Get a book's model-translation job: readiness, image count, pendingImages, the shared glossary (per-book entries and path), ready-to-use translation prompt (including glossary usage, image-placeholder preservation, image-text translation/rebuild rules, and book/chapter title translation rules), progress, pending chapter indexes, current batch, chapter list with sourcePath/sourceTitle/status, and the table-of-contents titles with whether each title / book title has been translated to Chinese. For PDF books it also returns pdf: layout status, pageCount, translatedPdfFile / buildError, and pages with text blocks (blockId like p1-b0, source text, translated status/translation) for use with save_pdf_page_translation. Large chapter lists (toc/book.chapters), pendingImages and pdf.pages are paginated: pass offset/limit for chapters, image_offset/image_limit for pendingImages and page_offset/page_limit for pdf.pages; response includes total/offset/limit/hasMore/nextOffset and per-list pagination metadata.",
     inputSchema: {
       type: "object",
       properties: {
         bookId: {
           type: "string",
           description: "Book id (upload id), e.g. 4cb8957b1778",
+        },
+        offset: {
+          type: "integer",
+          description: "Chapter list pagination offset for toc/book.chapters (default 0).",
+        },
+        limit: {
+          type: "integer",
+          description: "Maximum chapters/pages to return per list (default 100, max 500).",
+        },
+        image_offset: {
+          type: "integer",
+          description: "pendingImages pagination offset (default 0).",
+        },
+        image_limit: {
+          type: "integer",
+          description: "Maximum pendingImages to return (default 100, max 500).",
+        },
+        page_offset: {
+          type: "integer",
+          description: "PDF pages pagination offset for pdf.pages (default 0).",
+        },
+        page_limit: {
+          type: "integer",
+          description: "Maximum PDF pages to return (default 100, max 500).",
+        },
+      },
+      required: ["bookId"],
+    },
+  },
+  {
+    name: "get_glossary",
+    description:
+      "Get a book's shared glossary (persisted at /library/<bookId>/glossary.json, i.e. translations/<bookId>/glossary.json). Call before translating and follow every source→target mapping consistently across chapters and illustrations; parallel sub-agents share this glossary.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
+        },
+      },
+      required: ["bookId"],
+    },
+  },
+  {
+    name: "update_glossary",
+    description:
+      "Add, update, remove or replace a book's shared glossary entries. Sources/targets are trimmed and entries are deduplicated by source (case-insensitive). Use this while translating to record important names/places/terms so parallel sub-agents and later chapters use the same Simplified Chinese terminology. Returns counts (added/updated/removed/unchanged/count) and the full updated entries.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
+        },
+        entries: {
+          type: "array",
+          description:
+            "Entries to add or update (later duplicates of the same source win). Set remove: true with source only to remove a term.",
+          items: {
+            type: "object",
+            properties: {
+              source: {
+                type: "string",
+                description: "Original-language term or name (required, non-empty after trim).",
+              },
+              target: {
+                type: "string",
+                description: "Simplified Chinese translation (required unless remove: true).",
+              },
+              note: {
+                type: "string",
+                description: "Optional usage note.",
+              },
+              category: {
+                type: "string",
+                description: "Optional category, e.g. person, place, term.",
+              },
+              remove: {
+                type: "boolean",
+                description: "If true, remove this source term instead of adding/updating it.",
+              },
+            },
+            required: ["source"],
+          },
+        },
+        remove: {
+          type: "array",
+          description: "Optional list of source terms to remove.",
+          items: { type: "string" },
+        },
+        replace: {
+          type: "boolean",
+          description:
+            "If true, replace the whole glossary with the provided entries (default false = merge into existing glossary).",
         },
       },
       required: ["bookId"],
@@ -169,7 +290,7 @@ const TOOLS = [
   {
     name: "plan_translation",
     description:
-      "Server-side translation plan for a book: pending chapters with character/block/image counts, suggested parallel parts (split by ~60k chars unless 'parts' is given) and dispatch instructions telling the caller to automatically spawn one sub-agent per part in parallel. Works fully over MCP for remote servers. Pass prompt: true to include the translation prompt and instructions.",
+      "Server-side translation plan for a book: pending chapters with character/block/image counts, suggested parallel parts (split by ~60k chars unless 'parts' is given), the shared glossary (entries, path and instruction to call get_glossary/update_glossary) and dispatch instructions telling the caller to automatically spawn one sub-agent per part in parallel. Works fully over MCP for remote servers. Pass prompt: true to include the translation prompt and instructions.",
     inputSchema: {
       type: "object",
       properties: {
@@ -226,13 +347,21 @@ const TOOLS = [
   {
     name: "list_book_images",
     description:
-      "List a book's extracted illustrations with translated/skipped status, pendingImages, and the image translation prompt. Use this to see which images still need foreign text translated and rebuilt.",
+      "List a book's extracted illustrations with translated/skipped status, pendingImages, and the image translation prompt. Paginated with offset/limit (response includes total, offset, limit, hasMore, nextOffset); pendingImages lists all pending names.",
     inputSchema: {
       type: "object",
       properties: {
         bookId: {
           type: "string",
           description: "Book id (upload id).",
+        },
+        offset: {
+          type: "integer",
+          description: "Pagination offset for images (0-based, default 0).",
+        },
+        limit: {
+          type: "integer",
+          description: "Maximum images to return (default 100, max 500).",
         },
       },
       required: ["bookId"],
@@ -313,6 +442,47 @@ const TOOLS = [
         },
       },
       required: ["bookId", "chapter", "title", "content"],
+    },
+  },
+  {
+    name: "save_translation_chapter_chunk",
+    description:
+      "Chunked variant of save_translation_chapter for VERY LONG chapters whose full payload is too large for a single call. Submit content pieces in order (chunk_index from 0 to total_chunks - 1); the first chunk must include the Simplified Chinese 'title'. Partial chunks are stored safely under the book directory and do not count as translated and do not satisfy verify_translation until all chunks arrive. The final chunk assembles all chunks and finalizes with the exact same logic as save_translation_chapter (image placeholder enforcement, title handling, progress/status update, PDF sync, webhook firing, temp chunk cleanup). Resending the same chunk_index overwrites that chunk (safe retry); send reset: true with chunk_index 0 to discard an in-progress save and start over. Returns receivedChunks (count), receivedChunkIndexes, totalChunks, nextChunkIndex (null when completed) and completed. Use ordinary save_translation_chapter for normal chapters.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
+        },
+        chapter: {
+          description: "Chapter index (1-based number) or chapter id (e.g. 0001).",
+        },
+        title: {
+          type: "string",
+          description:
+            "Simplified Chinese chapter title for the table of contents (required on the first chunk, chunk_index 0).",
+        },
+        chunk_index: {
+          type: "integer",
+          description: "0-based chunk index (0 .. total_chunks - 1). Submit chunks in order.",
+        },
+        total_chunks: {
+          type: "integer",
+          description: "Total number of chunks for this chapter (integer 1..1000, same for every chunk).",
+        },
+        content: {
+          type: "string",
+          description:
+            "This chunk's translated Chinese Markdown text. Chunks are concatenated in order without adding separators.",
+        },
+        reset: {
+          type: "boolean",
+          description:
+            "If true, discard any in-progress chunks for this chapter and restart from chunk_index 0 (default false).",
+        },
+      },
+      required: ["bookId", "chapter", "chunk_index", "total_chunks", "content"],
     },
   },
   {
@@ -468,6 +638,56 @@ function textContent(text: string, isError = false) {
   return { content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) };
 }
 
+const DEFAULT_PAGE_LIMIT = 100;
+const MAX_PAGE_LIMIT = 500;
+
+function toInteger(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.floor(value);
+  if (typeof value === "string" && value.trim() !== "") {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) return Math.floor(numeric);
+  }
+  return undefined;
+}
+
+function parsePaging(
+  args: Record<string, unknown>,
+  offsetKey = "offset",
+  limitKey = "limit",
+  options: { defaultLimit?: number; maxLimit?: number } = {},
+): { offset: number; limit: number } {
+  const defaultLimit = options.defaultLimit ?? DEFAULT_PAGE_LIMIT;
+  const maxLimit = options.maxLimit ?? MAX_PAGE_LIMIT;
+  const rawOffset = toInteger(args[offsetKey]);
+  const rawLimit = toInteger(args[limitKey]);
+  const offset = rawOffset !== undefined && rawOffset > 0 ? rawOffset : 0;
+  const limit =
+    rawLimit !== undefined && rawLimit > 0
+      ? Math.min(maxLimit, rawLimit)
+      : Math.min(maxLimit, defaultLimit);
+  return { offset, limit };
+}
+
+function paginationMeta(total: number, offset: number, limit: number) {
+  const hasMore = offset < total && offset + limit < total;
+  return {
+    total,
+    offset,
+    limit,
+    hasMore,
+    nextOffset: hasMore ? offset + limit : null,
+  };
+}
+
+function paginateItems<T>(items: T[], offset: number, limit: number) {
+  const page = items.slice(offset, offset + limit);
+  return {
+    items: page,
+    returned: page.length,
+    ...paginationMeta(items.length, offset, limit),
+  };
+}
+
 function bookImageContent(image: {
   book: { id: string; title: string; titleZh: string };
   name: string;
@@ -578,12 +798,20 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
 
     case "list_uploads": {
       const files = await listUploads();
+      const { offset, limit } = parsePaging(args);
+      const page = paginateItems(files, offset, limit);
       return textContent(
         JSON.stringify(
           {
             ok: true,
             count: files.length,
-            files: files.map((f) => withUrl(f, request)),
+            total: page.total,
+            offset: page.offset,
+            limit: page.limit,
+            returned: page.returned,
+            hasMore: page.hasMore,
+            nextOffset: page.nextOffset,
+            files: page.items.map((f) => withUrl(f, request)),
           },
           null,
           2,
@@ -681,8 +909,26 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
 
     case "list_virtual_files": {
       const vfsPath = String(args.path ?? "/library").trim() || "/library";
+      const { offset, limit } = parsePaging(args);
       const result = await listVfs(vfsPath);
-      return textContent(JSON.stringify({ ok: true, ...result }, null, 2));
+      const page = paginateItems(result.entries, offset, limit);
+      return textContent(
+        JSON.stringify(
+          {
+            ok: true,
+            path: result.path,
+            entries: page.items,
+            total: page.total,
+            offset: page.offset,
+            limit: page.limit,
+            returned: page.returned,
+            hasMore: page.hasMore,
+            nextOffset: page.nextOffset,
+          },
+          null,
+          2,
+        ),
+      );
     }
 
     case "read_virtual_file": {
@@ -694,12 +940,16 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
         return bookImageContent(image);
       }
       const file = await readVfsFile(vfsPath);
+      const rawOffset = toInteger(args.offset);
+      const offset = rawOffset !== undefined && rawOffset > 0 ? rawOffset : 0;
+      const rawMaxChars = toInteger(args.max_chars);
       const maxChars =
-        typeof args.max_chars === "number" && Number.isFinite(args.max_chars)
-          ? Math.max(500, Math.min(200000, Math.floor(args.max_chars)))
-          : 60000;
-      const truncated = file.content.length > maxChars;
-      const content = truncated ? file.content.slice(0, maxChars) : file.content;
+        rawMaxChars !== undefined ? Math.max(1, Math.min(200000, rawMaxChars)) : 60000;
+      const totalChars = file.content.length;
+      const content = file.content.slice(offset, offset + maxChars);
+      const end = offset + content.length;
+      const hasMore = end < totalChars;
+      const nextOffset = hasMore ? end : null;
       return textContent(
         JSON.stringify(
           {
@@ -711,8 +961,13 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
             bookId: file.bookId,
             chapterId: file.chapterId,
             chapterTitle: file.chapterTitle,
-            truncated,
-            totalChars: file.content.length,
+            offset,
+            maxChars,
+            returnedChars: content.length,
+            truncated: hasMore,
+            totalChars,
+            hasMore,
+            nextOffset,
             content,
           },
           null,
@@ -724,8 +979,93 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
     case "get_translation_job": {
       const bookId = String(args.bookId ?? "").trim();
       if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const chapterPaging = parsePaging(args);
+      const imagePaging = parsePaging(args, "image_offset", "image_limit");
+      const pagePaging = parsePaging(args, "page_offset", "page_limit");
       const job = await getTranslationJob(bookId);
-      return textContent(JSON.stringify({ ok: true, ...job }, null, 2));
+      const { pdf: jobPdf, ...jobRest } = job;
+      const chapterPage = paginateItems(job.toc, chapterPaging.offset, chapterPaging.limit);
+      const chapterRecords = job.book.chapters.slice(
+        chapterPaging.offset,
+        chapterPaging.offset + chapterPaging.limit,
+      );
+      const imagePage = paginateItems(
+        job.pendingImages ?? [],
+        imagePaging.offset,
+        imagePaging.limit,
+      );
+      const pdf = jobPdf
+        ? {
+            ...jobPdf,
+            pages: jobPdf.pages.slice(
+              pagePaging.offset,
+              pagePaging.offset + pagePaging.limit,
+            ),
+            pagination: paginationMeta(jobPdf.pages.length, pagePaging.offset, pagePaging.limit),
+          }
+        : undefined;
+      return textContent(
+        JSON.stringify(
+          {
+            ok: true,
+            ...jobRest,
+            book: { ...job.book, chapters: chapterRecords },
+            ...(pdf ? { pdf } : {}),
+            toc: chapterPage.items,
+            pendingImages: imagePage.items,
+            pendingImagesTotal: imagePage.total,
+            pendingImagesPagination: paginationMeta(
+              imagePage.total,
+              imagePaging.offset,
+              imagePaging.limit,
+            ),
+            pagination: {
+              chapters: paginationMeta(job.toc.length, chapterPaging.offset, chapterPaging.limit),
+              pendingImages: paginationMeta(
+                imagePage.total,
+                imagePaging.offset,
+                imagePaging.limit,
+              ),
+              ...(jobPdf
+                ? {
+                    pdfPages: paginationMeta(
+                      jobPdf.pages.length,
+                      pagePaging.offset,
+                      pagePaging.limit,
+                    ),
+                  }
+                : {}),
+            },
+            total: chapterPage.total,
+            offset: chapterPage.offset,
+            limit: chapterPage.limit,
+            returned: chapterPage.returned,
+            hasMore: chapterPage.hasMore,
+            nextOffset: chapterPage.nextOffset,
+          },
+          null,
+          2,
+        ),
+      );
+    }
+
+    case "get_glossary": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const result = await getBookGlossary(bookId);
+      return textContent(JSON.stringify({ ok: true, ...result }, null, 2));
+    }
+
+    case "update_glossary": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const result = await updateBookGlossary({
+        bookId,
+        entries: args.entries as GlossaryInputEntry[] | undefined,
+        remove: args.remove as unknown[] | undefined,
+        replace: args.replace === true,
+      });
+      return textContent(JSON.stringify({ ok: true, ...result }, null, 2));
     }
 
     case "plan_translation": {
@@ -761,7 +1101,9 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
     case "list_book_images": {
       const bookId = String(args.bookId ?? "").trim();
       if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const { offset, limit } = parsePaging(args);
       const result = await listBookImages(bookId);
+      const page = paginateItems(result.images, offset, limit);
       return textContent(
         JSON.stringify(
           {
@@ -772,7 +1114,13 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
             imagesTranslated: result.images.filter((image) => image.translated).length,
             imagesSkipped: result.images.filter((image) => image.skipped).length,
             pendingImages: result.pendingImages,
-            images: result.images,
+            images: page.items,
+            total: page.total,
+            offset: page.offset,
+            limit: page.limit,
+            returned: page.returned,
+            hasMore: page.hasMore,
+            nextOffset: page.nextOffset,
             imagePrompt: result.imagePrompt,
           },
           null,
@@ -848,6 +1196,23 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
           2,
         ),
       );
+    }
+
+    case "save_translation_chapter_chunk": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const content = typeof args.content === "string" ? args.content : "";
+      if (!content) return textContent("Error: 'content' is required", true);
+      const result = await saveTranslationChapterChunk({
+        bookId,
+        chapter: (args.chapter as number | string | undefined) ?? "",
+        title: typeof args.title === "string" ? args.title : undefined,
+        chunkIndex: toInteger(args.chunk_index) ?? Number.NaN,
+        totalChunks: toInteger(args.total_chunks) ?? Number.NaN,
+        content,
+        reset: args.reset === true,
+      });
+      return textContent(JSON.stringify({ ok: true, ...result }, null, 2));
     }
 
     case "save_pdf_page_translation": {
@@ -956,7 +1321,7 @@ async function handleRpc(message: any, request: Request): Promise<unknown | null
       capabilities: { tools: { listChanged: false } },
       serverInfo: SERVER_INFO,
       instructions:
-        "Shuyi (书译) MCP server. Use upload_file to store a file, list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters. Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations). For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': read source chapters with read_virtual_file, translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. For PDF books, the wrapper persists PDF layout blocks (layout.json) and rebuilds a layout-preserving translated.pdf after chapter saves; keep the same paragraph/heading count and order as the source chapter, or call save_pdf_page_translation with { bookId, page?, blocks: [{ blockId, text }] } (block ids such as p1-b0 from get_translation_job.pdf.pages) to place translations precisely. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one sub-agent per suggested part, each translating only its assigned chapters via read_virtual_file + save_translation_chapter), then merge titles/images and verify. Use plan_translation for a server-side pending-chapter plan with block/image counts and dispatch instructions, get_pdf_chapter_blocks for per-chapter PDF block counts, and verify_translation for server-side end-to-end verification (status, pending chapters/images, titles, PDF blocks, image placeholders, translated.pdf, README.md/toc.md). API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64).",
+        "Shuyi (书译) MCP server. Use upload_file to store a file, list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters. Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations, glossary.json holds the shared terminology). Large list responses (list_uploads, list_virtual_files, get_translation_job, list_book_images) are paginated: pass offset/limit and follow nextOffset while hasMore is true. Long files should be read in chunks with read_virtual_file's offset + max_chars; responses include totalChars, truncated, hasMore and nextOffset. For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': call get_glossary before translating and follow its source→target terminology consistently, record important new names/terms with update_glossary so parallel sub-agents share them, read source chapters with read_virtual_file (reading subsequent chunks via offset until nextOffset is null), translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For very long chapters whose full payload is too large, use save_translation_chapter_chunk with chunk_index/total_chunks instead; partial chunks do not count as translated until all chunks arrive and the final chunk finalizes exactly like save_translation_chapter. For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. For PDF books, the wrapper persists PDF layout blocks (layout.json) and rebuilds a layout-preserving translated.pdf after chapter saves; keep the same paragraph/heading count and order as the source chapter, or call save_pdf_page_translation with { bookId, page?, blocks: [{ blockId, text }] } (block ids such as p1-b0 from get_translation_job.pdf.pages) to place translations precisely. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one sub-agent per suggested part, each translating only its assigned chapters via read_virtual_file + save_translation_chapter), then merge titles/images and verify. Use plan_translation for a server-side pending-chapter plan with block/image counts, glossary guidance and dispatch instructions, get_pdf_chapter_blocks for per-chapter PDF block counts, and verify_translation for server-side end-to-end verification (status, pending chapters/images, titles, PDF blocks, image placeholders, translated.pdf, README.md/toc.md). API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64).",
     });
   }
 
