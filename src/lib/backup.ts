@@ -163,7 +163,10 @@ export async function createBackupArchive(
 
     if (includeUploads) {
       const uploadFiles = (await walkRegularFiles(uploadsDir, { skipTransient: true })).filter(
-        (file) => !file.relative.split("/").includes(MCP_UPLOADS_DIR_NAME),
+        (file) =>
+          !file.relative.split("/").includes(MCP_UPLOADS_DIR_NAME) &&
+          /^[a-f0-9]{12}__/.test(file.relative) &&
+          !file.relative.includes("/"),
       );
       const addedUploadFiles: ArchivedFileInfo[] = [];
       for (const file of uploadFiles) {
@@ -250,7 +253,7 @@ export async function describeBackup(options: {
     url: `${base}${relativeUrl}`,
     fileNamePattern: "shuyi-backup-YYYYMMDD-HHMMSS.zip",
     note: includeUploads
-      ? "Download the ZIP to back up translations/** plus uploads/** and uploads.json metadata. Restore is manual; no restore endpoint is provided."
-      : "Download the ZIP to back up translations/**. Pass includeUploads=true to also include uploads/** and uploads.json metadata. Restore is manual; no restore endpoint is provided.",
+      ? "Download the ZIP to back up translations/** plus uploads/** and uploads.json metadata. Restore it with POST /api/backup/restore (multipart field 'file', raw application/zip, or JSON { uploadId, conflict }), or upload the ZIP and call the MCP tool restore_backup."
+      : "Download the ZIP to back up translations/**. Pass includeUploads=true to also include uploads/** and uploads.json metadata. Restore it with POST /api/backup/restore (multipart field 'file', raw application/zip, or JSON { uploadId, conflict }), or upload the ZIP and call the MCP tool restore_backup.",
   };
 }

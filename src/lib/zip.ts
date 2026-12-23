@@ -14,8 +14,11 @@ import { createDeflateRaw } from "node:zlib";
  *   without buffering the whole file in memory
  * - CRC32 + central directory + EOCD
  *
- * ZIP64 is intentionally not implemented: archives must stay below 4 GiB and
- * 65,535 entries, which is ample for book exports and workspace backups.
+ * ZIP64 writing is intentionally not implemented: archives must stay below
+ * 4 GiB and 65,535 entries, which is ample for book exports and workspace
+ * backups. Oversized entries / archives and entry-count overflows are rejected
+ * with a clear error and the partial archive is removed instead of silently
+ * emitting a corrupt ZIP32 file. (The reader in `unzip.ts` supports ZIP64.)
  */
 
 const LOCAL_FILE_HEADER_SIG = 0x04034b50;
@@ -29,6 +32,7 @@ const METHOD_STORE = 0;
 const METHOD_DEFLATE = 8;
 const MAX_UINT32 = 0xffffffff;
 const MAX_ENTRIES = 0xffff;
+const ZIP64_WRITER_ERROR = "ZIP64 is not supported by the backup writer";
 const READ_CHUNK_SIZE = 256 * 1024;
 
 const CRC_TABLE = (() => {
@@ -155,6 +159,9 @@ export class ZipWriter {
   }
 
   private async writeAll(buffer: Buffer): Promise<void> {
+    if (this.offset + buffer.length > MAX_UINT32) {
+      throw new Error(`ZIP archive exceeds 4 GiB limit (${ZIP64_WRITER_ERROR})`);
+    }
     let written = 0;
     while (written < buffer.length) {
       const { bytesWritten } = await this.handle.write(
@@ -199,12 +206,23 @@ export class ZipWriter {
     return descriptor;
   }
 
+  private ensureCanAddEntry(): void {
+    if (this.entries.length >= MAX_ENTRIES) {
+      throw new Error(
+        `Too many entries for ZIP archive (max ${MAX_ENTRIES}; ${ZIP64_WRITER_ERROR})`,
+      );
+    }
+  }
+
   /** Add an in-memory entry. */
   async addBuffer(name: string, data: Buffer | Uint8Array, options: ZipAddOptions = {}): Promise<void> {
     if (this.finalized) throw new Error("ZIP archive is already finalized");
     const nameBuffer = validateEntryName(name);
     const raw = Buffer.isBuffer(data) ? data : Buffer.from(data);
-    if (raw.length > MAX_UINT32) throw new Error(`Entry too large for ZIP: ${name}`);
+    if (raw.length > MAX_UINT32) {
+      throw new Error(`Entry too large for ZIP: ${name} (${ZIP64_WRITER_ERROR})`);
+    }
+    this.ensureCanAddEntry();
 
     const wantDeflate = options.compress ?? !shouldStoreEntry(name);
     let method = METHOD_STORE;
@@ -227,6 +245,11 @@ export class ZipWriter {
     const crc = crc32(raw);
     const { time, date } = dosDateTime(options.mtime ?? new Date());
     const localHeaderOffset = this.offset;
+    const entryBytes =
+      30 + nameBuffer.length + payload.length + 16;
+    if (localHeaderOffset + entryBytes > MAX_UINT32) {
+      throw new Error(`ZIP archive exceeds 4 GiB limit (${ZIP64_WRITER_ERROR})`);
+    }
     await this.writeAll(this.buildLocalHeader(nameBuffer, method, time, date));
     await this.writeAll(nameBuffer);
     if (payload.length > 0) await this.writeAll(payload);
@@ -252,6 +275,7 @@ export class ZipWriter {
   async addFile(name: string, filePath: string, options: ZipFileAddOptions = {}): Promise<boolean> {
     if (this.finalized) throw new Error("ZIP archive is already finalized");
     const nameBuffer = validateEntryName(name);
+    this.ensureCanAddEntry();
     const ignoreErrors = options.ignoreErrors === true;
 
     let source: FileHandle;
@@ -271,7 +295,12 @@ export class ZipWriter {
         if (ignoreErrors) return false;
         throw new Error(`Not a regular file: ${filePath}`);
       }
-      if (stat.size > MAX_UINT32) throw new Error(`Entry too large for ZIP: ${name}`);
+      if (stat.size > MAX_UINT32) {
+        throw new Error(`Entry too large for ZIP: ${name} (${ZIP64_WRITER_ERROR})`);
+      }
+      if (this.offset + 30 + nameBuffer.length + stat.size + 16 > MAX_UINT32) {
+        throw new Error(`ZIP archive exceeds 4 GiB limit (${ZIP64_WRITER_ERROR})`);
+      }
 
       const wantDeflate = (options.compress ?? !shouldStoreEntry(name)) && stat.size > 0;
       const method = wantDeflate ? METHOD_DEFLATE : METHOD_STORE;
@@ -316,7 +345,7 @@ export class ZipWriter {
       await (pipeline as any)(...streams);
 
       if (uncompressedSize > MAX_UINT32 || compressedSize > MAX_UINT32) {
-        throw new Error(`Entry too large for ZIP: ${name}`);
+        throw new Error(`Entry too large for ZIP: ${name} (${ZIP64_WRITER_ERROR})`);
       }
       await this.writeAll(
         this.buildDataDescriptor(crc, compressedSize, uncompressedSize),
@@ -352,9 +381,12 @@ export class ZipWriter {
     if (this.finalized) return;
     if (this.entries.length > MAX_ENTRIES) {
       await this.abort();
-      throw new Error("Too many entries for ZIP archive (max 65535)");
+      throw new Error(
+        `Too many entries for ZIP archive (max ${MAX_ENTRIES}; ${ZIP64_WRITER_ERROR})`,
+      );
     }
     this.finalized = true;
+    try {
     const centralStart = this.offset;
     for (const entry of this.entries) {
       const header = Buffer.alloc(46);
@@ -380,7 +412,7 @@ export class ZipWriter {
     }
     const centralSize = this.offset - centralStart;
     if (centralStart > MAX_UINT32 || centralSize > MAX_UINT32) {
-      throw new Error("ZIP archive exceeds 4 GiB limit");
+      throw new Error(`ZIP archive exceeds 4 GiB limit (${ZIP64_WRITER_ERROR})`);
     }
     const eocd = Buffer.alloc(22);
     eocd.writeUInt32LE(EOCD_SIG, 0);
@@ -393,6 +425,11 @@ export class ZipWriter {
     eocd.writeUInt16LE(0, 20); // comment length
     await this.writeAll(eocd);
     await this.handle.close();
+    } catch (error) {
+      await this.handle.close().catch(() => undefined);
+      await fs.rm(this.outputPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 
   /** Close the handle without writing a valid central directory (error path). */

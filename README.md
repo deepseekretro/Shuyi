@@ -26,7 +26,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3
 - 插图文字翻译与重建：不使用 OCR 工具，而是通过 MCP `get_book_image`（或 `read_virtual_file` 读取 `/library/<bookId>/images/<name>`）把图片直接作为 MCP image content 喂给多模态大模型并附带提示词；模型识别外文文字、翻译为简体中文并重建图片（图像编辑/生成工具输出 base64，或生成完整 SVG），再用 `save_book_image` 提交。原图备份在 `translations/<bookId>/images/original/`，阅读器自动显示重建后的中文图片；无外文文字或已是中文的图片用 `mark_skipped: true` 标记
 - 删除上传文件（前端或 `DELETE /api/uploads/[name]`、MCP `delete_upload`）时会同步清理对应的翻译记录与译文目录，不残留「正在翻译」的书籍
 - MCP 大规模 / 长文本支持：每本书共享术语表 `translations/<bookId>/glossary.json`（`get_glossary` / `update_glossary`）；列表接口与翻译任务支持 `offset` / `limit` 分页（`total` / `hasMore` / `nextOffset`）；`read_virtual_file` 支持 `offset` + `max_chars` 分块读取；超长章节可用 `save_translation_chapter_chunk` 分块保存，全部到齐后按与 `save_translation_chapter` 相同逻辑合并落盘；大文件上传可用 MCP 分块 / 断点续传 `begin_upload` → `upload_file_chunk` → `finish_upload`（`abort_upload` 放弃），避免单个超大 base64 JSON 请求
-- 单书导出（Markdown / JSON / ZIP）与整站备份（ZIP）：支持 HTTP 下载与 MCP `export_book` / `create_backup`，详见下方「导出与备份」
+- 单书导出（Markdown / JSON / ZIP）与整站备份 / 安全恢复（ZIP）：支持 HTTP 下载与 MCP `export_book` / `create_backup`，以及 HTTP `POST /api/backup/restore` 与 MCP `restore_backup` 恢复备份，详见下方「导出与备份」
 - 译文内容质量校验：`verify_translation` 保留原有硬性检查与返回字段，额外对每章做覆盖率 / 中文字符占比（未翻译检测）、Markdown 标题 / 段落结构漂移、数字 / 百分比 / 年份一致性、术语表译名一致性与图片占位检查；内容问题默认仅作为 `warnings` 返回（不改变 `ok`），传 `strict: true` 时警告也会使 `ok: false`。返回 `quality` 汇总、`contentChecks`（支持 `offset` / `limit` 分页的每章统计）、`suspiciousChapters`、`missingNumbers`、`glossaryInconsistencies`
 - 健康检查：`GET /api/health`
 
@@ -77,6 +77,7 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
 - `GET /api/books/[id]/export?format=md|json|zip`：导出单本书（默认 `md`，支持 `HEAD`；返回附件下载与 UTF-8 文件名）
 - `GET / PUT /api/books/[id]/glossary`：读取 / 保存单本书的术语表（与 MCP `get_glossary` / `update_glossary` 共用同一套校验、`withBookLock` 锁与原子写入；`PUT` 支持 `entries`、`remove`、`replace`，无效 book id / 载荷返回 `400`，书籍不存在返回 `404`）
 - `GET /api/backup`：下载整站备份 ZIP（可选 `?includeUploads=1` 同时备份上传文件；支持 `HEAD`）
+- `POST /api/backup/restore`：恢复备份 ZIP（`multipart/form-data` 字段 `file`、原始 `application/zip` 请求体，或 JSON `{ "uploadId": "...", "conflict": "skip|overwrite" }`；超过恢复大小上限返回 `413`，无效归档 / 参数返回 `400`，上传不存在返回 `404`）
 
 ## 导出与备份
 
@@ -98,12 +99,44 @@ ZIP 由内置的无依赖流式写入器生成（UTF-8 文件名、store / defla
 - `translations/**`：全部译文目录（`book.json`、章节目录、原文、插图、`layout.json`、`translated.pdf`、阅读进度、术语表等）
 - 可选 `uploads/**` 与 `uploads.json` 上传元数据列表（仅在 `includeUploads=1` 时）
 - 自动跳过临时 / 半成品文件（`*.tmp`、`*.part`、`.DS_Store` 等）与符号链接，写入过程中文件瞬时消失不会导致备份失败；归档同样流式写盘并在下载结束后清理临时文件
-- **不提供恢复接口**（不实现高风险的服务端解压）：恢复时手动停止服务，将 ZIP 中的 `translations/`（以及需要的 `uploads/`）解压回对应数据目录；`manifest.json` 仅用于核对备份内容与版本
+- ZIP 写入器生成标准 ZIP32 归档；当条目数或单文件 / 偏移超过 ZIP32 上限（4 GiB / 65535 条）时会在写入损坏归档前明确报错并清理半成品，不会静默生成坏包。内置读取器支持读取 ZIP64 归档（EOCD64 / locator / ZIP64 extra 字段）
+
+### 备份恢复
+
+`POST /api/backup/restore` 与 MCP `restore_backup` 使用同一套恢复服务，返回相同的 JSON 摘要。恢复前会先在临时目录完整解包、校验 CRC32 与结构，确认无误后才应用到 `translations/` / `uploads/`（遵循 `LIBREGET_TRANSLATION_DIR` / `LIBREGET_UPLOAD_DIR`）。
+
+HTTP 方式（三种请求体任选其一）：
+
+- `multipart/form-data`：字段 `file` 为备份 ZIP，可选表单字段 `conflict=skip|overwrite`（流式写入临时文件，不把整个 ZIP 读入内存）
+- 原始请求体：`Content-Type: application/zip`，可选查询参数 `?conflict=skip|overwrite`
+- 已上传的 ZIP：`Content-Type: application/json`，`{ "uploadId": "<上传 id / storedName / 文件名>", "conflict": "skip|overwrite" }`（例如先通过 `POST /api/upload` 上传备份 ZIP）
+
+MCP 方式（不通过工具参数传整包 base64）：
+
+1. 用 `upload_file`（小包）或分块 `begin_upload` → `upload_file_chunk` → `finish_upload`（大包）上传备份 ZIP，得到 `file.id` / `file.storedName` / `file.name`，也可用 `list_uploads` 查找
+2. 调用 `restore_backup`：`uploadId` 传上传 id、`storedName` 或原文件名（也支持别名 `filename`），可选 `conflict`（默认 `skip`）
+
+冲突策略：
+
+- `skip`（默认）：已存在的书籍目录（`translations/<bookId>`）与上传文件（`uploads/<12hex>__<name>`）保持不变并在摘要中报告为 skipped；不存在的书籍 / 上传正常恢复
+- `overwrite`：已存在的书籍目录通过临时目录原子替换（失败时回滚到原目录，不合并旧文件）；已存在的上传文件安全覆盖；不会删除备份外的其他书籍或上传文件
+
+校验与安全限制：
+
+- 仅允许 `manifest.json`、`translations/<12位hex bookId>/**`、`uploads/<12位hex id>__<name>`、`uploads.json`；未知顶层文件 / 非法路径 / 目录穿越 / 绝对路径 / 反斜杠 / NUL / 重复路径 / 符号链接或特殊文件条目一律拒绝
+- `manifest.json` 必须为 `{ version: 1, createdAt, books, files, includesUploads }` 且 `books` / `files` 计数与归档一致；每个书目录必须包含可解析且 `id` 与目录名一致的 `book.json`；`uploads.json` 元数据会校验版本、数量、`storedName` / 大小等，缺失上传文件允许恢复并给出 warning
+- 自动跳过瞬时 / 半成品条目（`*.tmp`、`*.part`、`.mcp-uploads/**`）并记录 warnings；旧备份中 `translations/` 下的零散非书文件也会被安全跳过
+- 加密 / 不支持的压缩方法 / 分卷 / 损坏 / 截断 / CRC 不匹配的 ZIP 会以清晰错误拒绝；限制条目数、单条目解压大小、总解压大小与压缩比以防 zip-bomb；超过恢复请求大小上限返回 `413`（`LIBREGET_MAX_RESTORE_BYTES`，默认等于 `LIBREGET_MAX_UPLOAD_BYTES` 即 1 GB）
+- 单书应用通过 `withBookLock` 串行化；临时 staging / 回滚目录无论成功失败都会清理
+- 返回摘要包含 `manifest`、`conflict`、`restoredBookIds` / `skippedBookIds` / `overwrittenBookIds`、`restoredBooks` / `overwrittenBooks`、`restoredUploads` / `skippedUploads` / `overwrittenUploads`、`uploadFiles` / `uploadFilesRestored` / `uploadFilesSkipped` / `uploadFilesOverwritten`、`restoredFiles`、`bytesExtracted`、`archiveSize`、`durationMs`、`warnings`、合并后的 `uploadsMetadata`
+
+HTTP 状态码：成功 `200`；无效请求 / 冲突策略 / 归档 / 清单 / 书籍 / 上传条目 `400`；超过大小上限 `413`；JSON `uploadId` 找不到对应上传 `404`。`GET` / `HEAD /api/backup` 行为不变。
 
 MCP 工具：
 
 - `export_book`：`bookId`、可选 `format`（`md` / `json` / `zip`，仅用于返回选中项）；返回书名 / 作者 / 章节统计与 `md`、`json`、`zip` 三种格式的绝对 / 相对下载 URL（基于请求的 `publicBaseUrl`）
 - `create_backup`：可选 `includeUploads: true`；返回书籍数、上传数、`relativeUrl` 与绝对下载 `url`；备份内容本身通过 HTTP 下载 ZIP 获取
+- `restore_backup`：`uploadId`（必填，上传 id / storedName / 原文件名，也支持 `filename` 别名）、可选 `conflict`（`skip` 默认 / `overwrite`）；先上传备份 ZIP 再调用，返回与 `POST /api/backup/restore` 相同的摘要
 
 ## MCP 接口
 
@@ -141,6 +174,7 @@ MCP 工具：
   - `update_translation_titles`：`bookId`、可选 `titleZh`（中文书名）、可选 `authorZh`（中文作者名）、可选 `titles`（`[{ chapter, title }]` 中文目录标题）；更新 `book.json` 并重新生成 `toc.md` / `README.md`
   - `export_book`：`bookId`、可选 `format`（`md` / `json` / `zip`）；返回导出元数据与 Markdown / JSON / ZIP 下载 URL
   - `create_backup`：可选 `includeUploads`（默认 `false`）；返回整站备份 ZIP 的摘要与下载 URL
+  - `restore_backup`：`uploadId`（上传 id / storedName / 原文件名，也支持 `filename`）、可选 `conflict`（`skip` 默认 / `overwrite`）；恢复已上传的备份 ZIP（先用 `upload_file` 或分块上传，不要把整包 base64 放进工具参数），返回与 `POST /api/backup/restore` 相同的恢复摘要
 
 ### 标准 Runbook（纯 MCP）
 
@@ -209,7 +243,7 @@ pnpm test
 HOST=127.0.0.1 PORT=4321 node --env-file=.env dist/server/entry.mjs
 ```
 
-`pnpm test` 使用 Node 内置测试运行器（`node --test`），通过 `tests/register.mjs` 解析 `@/*` 别名并把 `LIBREGET_TRANSLATION_DIR` / `LIBREGET_UPLOAD_DIR` 指向临时目录，不会读写真实的 `translations/` 与 `uploads/`；覆盖 ZIP 写入与解包校验、导出 Markdown / JSON / ZIP、整站备份（含 `includeUploads` 与临时文件 / 符号链接 / `.mcp-uploads` 会话过滤）、上传扩展名嗅探与文件名清理、MCP 分块上传会话（乱序 / 幂等重试 / 校验 / 大小上限 / 清理与过期回收）、增强验收检查与术语表、阅读进度校验、VFS 路径安全、章节保存与标题更新、PDF 版式块解析 / 映射，以及插图工作流（领取 / 租约过期续跑、批量保存与部分失败、图注渲染、回滚、审计、持久化与清理、原图 / 缩略图路由与参数校验）。测试使用系统 `unzip` 辅助校验归档完整性。
+`pnpm test` 使用 Node 内置测试运行器（`node --test`），通过 `tests/register.mjs` 解析 `@/*` 别名并把 `LIBREGET_TRANSLATION_DIR` / `LIBREGET_UPLOAD_DIR` 指向临时目录，不会读写真实的 `translations/` 与 `uploads/`；覆盖纯 JS ZIP 读写（store / deflate / data descriptor / UTF-8 文件名 / ZIP64 读取 / 路径安全攻击 / CRC 与截断损坏 / zip-bomb 限制）、导出 Markdown / JSON / ZIP、整站备份（含 `includeUploads` 与临时文件 / 符号链接 / `.mcp-uploads` 会话过滤）、备份恢复（roundtrip、skip / overwrite、缺失上传、清单与结构校验、失败回滚、staging 清理、HTTP 200/400/404/413 与 MCP `restore_backup`）、上传扩展名嗅探与文件名清理、MCP 分块上传会话（乱序 / 幂等重试 / 校验 / 大小上限 / 清理与过期回收）、增强验收检查与术语表、阅读进度校验、VFS 路径安全、章节保存与标题更新、PDF 版式块解析 / 映射、插图工作流（领取 / 租约过期续跑、批量保存与部分失败、图注渲染、回滚、审计、持久化与清理、原图 / 缩略图路由与参数校验），以及前端体验辅助函数（上传测速 / ETA、目录过滤、正文与插图进度）。测试与运行时均不依赖系统 `unzip` CLI。
 
 `pnpm dev` / `pnpm build` 会先执行 `scripts/prepare-pdfjs.mjs`，把 `pdfjs-dist` 的 worker、cmaps 与 standard_fonts 复制到 `public/pdfjs/`（已 gitignore），供浏览器端 PDF 阅读器离线加载。中文字体默认读取 `assets/fonts/NotoSansSC-Regular.otf` 与 `NotoSansSC-Bold.otf`，也可用 `LIBREGET_FONT_DIR` 指定字体目录。
 

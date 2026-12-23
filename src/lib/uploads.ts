@@ -1,11 +1,8 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 import { extractPdfPlainText } from "@/lib/pdf";
-
-const execFileAsync = promisify(execFile);
+import { openZip } from "@/lib/unzip";
 
 export const UPLOADS_DIR =
   process.env.LIBREGET_UPLOAD_DIR || path.resolve(process.cwd(), "uploads");
@@ -341,12 +338,18 @@ export async function deleteUpload(idOrName: string): Promise<UploadRecord | nul
 }
 
 async function extractDocxText(filePath: string): Promise<string | null> {
+  let archive;
   try {
-    const { stdout } = await execFileAsync("unzip", ["-p", filePath, "word/document.xml"], {
-      timeout: 20000,
-      maxBuffer: 50 * 1024 * 1024,
+    archive = await openZip(filePath, {
+      limits: { maxEntryUncompressedBytes: 50 * 1024 * 1024, maxTotalUncompressedBytes: 200 * 1024 * 1024 },
     });
-    return stdout
+    const entry =
+      archive.entries.find((candidate) => candidate.path === "word/document.xml") ??
+      archive.entries.find((candidate) => candidate.path.toLowerCase() === "word/document.xml");
+    if (!entry) return null;
+    const xml = await archive.readEntry(entry, { maxBytes: 50 * 1024 * 1024 });
+    return xml
+      .toString("utf8")
       .replace(/<w:tab[^>]*\/>/g, "\t")
       .replace(/<\/w:p>/g, "\n")
       .replace(/<[^>]+>/g, "")
@@ -359,6 +362,8 @@ async function extractDocxText(filePath: string): Promise<string | null> {
       .trim();
   } catch {
     return null;
+  } finally {
+    if (archive) await archive.close().catch(() => undefined);
   }
 }
 
@@ -387,11 +392,11 @@ export async function extractUploadText(
   let raw: string | null = null;
   let source: ExtractedUploadText["source"] = "text";
 
-  if (isTextFile(record)) {
-    raw = await fs.readFile(filePath, "utf8");
-  } else if (record.extension === ".docx") {
+  if (record.extension === ".docx") {
     raw = await extractDocxText(filePath);
     source = "docx";
+  } else if (isTextFile(record)) {
+    raw = await fs.readFile(filePath, "utf8");
   } else if (record.extension === ".pdf") {
     raw = await extractPdfText(filePath);
     source = "pdf";
