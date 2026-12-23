@@ -65,6 +65,8 @@ const MIME_BY_EXT: Record<string, string> = {
   ".bmp": "image/bmp",
   ".pdf": "application/pdf",
   ".epub": "application/epub+zip",
+  ".mobi": "application/x-mobipocket-ebook",
+  ".azw3": "application/vnd.amazon.ebook",
   ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   ".mp3": "audio/mpeg",
   ".wav": "audio/wav",
@@ -127,7 +129,12 @@ export function mimeForName(name: string, fallback?: string): string {
 
 export function isTranslatableExtension(extension: string): boolean {
   const normalized = String(extension || "").toLowerCase();
-  return normalized === ".epub" || normalized === ".pdf";
+  return (
+    normalized === ".epub" ||
+    normalized === ".pdf" ||
+    normalized === ".mobi" ||
+    normalized === ".azw3"
+  );
 }
 
 export function isTranslatableFilename(name: string): boolean {
@@ -172,6 +179,10 @@ function sniffExtension(data: Buffer): string {
     // EPUB is a ZIP archive whose first entry is usually "mimetype" with application/epub+zip.
     const head = data.subarray(0, 4096).toString("latin1");
     if (head.includes("application/epub+zip")) return ".epub";
+  }
+  // MOBI/KF8 files are PalmDOC databases with type/creator "BOOKMOBI".
+  if (data.length >= 68 && data.subarray(60, 68).toString("latin1") === "BOOKMOBI") {
+    return ".mobi";
   }
   return "";
 }

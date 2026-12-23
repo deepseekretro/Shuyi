@@ -46,7 +46,7 @@ const TOOLS = [
   {
     name: "upload_file",
     description:
-      "Upload a file into the Shuyi workspace. Provide UTF-8 text via 'content', or binary content via 'content_base64'. Returns metadata and an upload id that can be read with get_upload.",
+      "Upload a file into the Shuyi workspace. Provide UTF-8 text via 'content', or binary content via 'content_base64'. EPUB, PDF and MOBI books are preprocessed synchronously into translation chapters. Returns metadata and an upload id that can be read with get_upload.",
     inputSchema: {
       type: "object",
       properties: {
@@ -60,7 +60,8 @@ const TOOLS = [
         },
         content_base64: {
           type: "string",
-          description: "Base64-encoded content. Use this for binary files such as images or PDFs.",
+          description:
+            "Base64-encoded content. Use this for binary files such as images, PDFs, EPUBs or MOBI books.",
         },
         mime_type: {
           type: "string",
@@ -81,7 +82,7 @@ const TOOLS = [
   {
     name: "get_upload",
     description:
-      "Read an uploaded file by id (or stored/file name). Text-like files, DOCX and PDF are returned as extracted text; images are returned as MCP image content; other binaries return metadata only.",
+      "Read an uploaded file by id (or stored/file name). Text-like files, DOCX and PDF are returned as extracted text; images are returned as MCP image content; other binaries (including EPUB and MOBI books, which are preprocessed into /library) return metadata only.",
     inputSchema: {
       type: "object",
       properties: {
@@ -724,7 +725,7 @@ async function handleRpc(message: any, request: Request): Promise<unknown | null
       capabilities: { tools: { listChanged: false } },
       serverInfo: SERVER_INFO,
       instructions:
-        "Shuyi (书译) MCP server. Use upload_file to store a file, list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations). For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': read source chapters with read_virtual_file, translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title and every chapter title into Simplified Chinese with update_translation_titles so toc.md is fully Chinese. API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64).",
+        "Shuyi (书译) MCP server. Use upload_file to store a file, list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters. Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations). For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': read source chapters with read_virtual_file, translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title and every chapter title into Simplified Chinese with update_translation_titles so toc.md is fully Chinese. API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64).",
     });
   }
 

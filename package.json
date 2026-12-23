@@ -19,6 +19,7 @@
     "@fontsource-variable/noto-sans-sc": "^5.3.2",
     "@fontsource-variable/noto-serif-sc": "^5.3.2",
     "@fontsource/lxgw-wenkai": "^5.3.1",
+    "@lingo-reader/mobi-parser": "0.4.7",
     "@napi-rs/canvas": "^1.2.1",
     "@paper-design/shaders-react": "^0.0.84",
     "@radix-ui/react-slot": "^1.5.4",

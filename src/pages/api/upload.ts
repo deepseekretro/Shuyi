@@ -90,7 +90,7 @@ export const POST: APIRoute = async ({ request }) => {
       | undefined;
     if (translatable) {
       try {
-        // Preprocess synchronously: parse EPUB/PDF, extract cover, write
+        // Preprocess synchronously: parse EPUB/PDF/MOBI, extract cover, write
         // source/*.md, book.json, toc.md and README.md before responding so
         // MCP clients only need to translate.
         const book = await translateBook(record.id);

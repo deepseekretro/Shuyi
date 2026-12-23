@@ -91,7 +91,11 @@ export const GET: APIRoute = async ({ params }) => {
     book.id,
     book.titleZh || book.title,
     book.author,
-    book.sourceType === "pdf" ? "PDF · 中文译本" : "EPUB · 中文译本",
+    book.sourceType === "pdf"
+      ? "PDF · 中文译本"
+      : book.sourceType === "mobi"
+        ? "MOBI · 中文译本"
+        : "EPUB · 中文译本",
   );
   return new Response(svg, {
     status: 200,

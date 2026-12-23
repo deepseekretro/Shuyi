@@ -224,7 +224,7 @@ function fileIcon(name: string): ReactNode {
   if (["jpg", "jpeg", "png", "webp", "gif", "avif"].includes(ext)) {
     return <ImageIcon className="size-5" />;
   }
-  if (["vtt", "srt", "txt", "json", "ass", "md", "epub", "pdf"].includes(ext)) {
+  if (["vtt", "srt", "txt", "json", "ass", "md", "epub", "pdf", "mobi", "azw3"].includes(ext)) {
     return <FileText className="size-5" />;
   }
   return <Film className="size-5" />;
@@ -724,7 +724,7 @@ export default function ShuyiApp() {
       setSelectedBookId(null);
       setExpandedBookId(data.file.id);
       setUploadDialogOpen(false);
-      const isTranslatable = [".epub", ".pdf"].includes(
+      const isTranslatable = [".epub", ".pdf", ".mobi", ".azw3"].includes(
         data.file.extension.toLowerCase(),
       );
       if (isTranslatable) {
@@ -1552,7 +1552,7 @@ export default function ShuyiApp() {
                   {uploads.map((upload) => {
                     const book = bookById.get(upload.id);
                     const selected = selectedUploadId === upload.id;
-                    const isTranslatable = [".epub", ".pdf"].includes(
+                    const isTranslatable = [".epub", ".pdf", ".mobi", ".azw3"].includes(
                       upload.extension.toLowerCase(),
                     );
                     const busy =
@@ -1743,7 +1743,7 @@ export default function ShuyiApp() {
                 const book = bookById.get(upload.id);
                 const expanded = expandedBookId === upload.id;
                 const selected = selectedUploadId === upload.id;
-                const isTranslatable = [".epub", ".pdf"].includes(
+                const isTranslatable = [".epub", ".pdf", ".mobi", ".azw3"].includes(
                   upload.extension.toLowerCase(),
                 );
                 const busy =
@@ -1846,7 +1846,7 @@ export default function ShuyiApp() {
                           </div>
                         ) : (
                           <p className="px-2 py-2 text-[11px] text-muted-foreground">
-                            非 EPUB / PDF 文件，仅支持上传与 MCP 读取。
+                            非 EPUB / PDF / MOBI 文件，仅支持上传与 MCP 读取。
                           </p>
                         )}
                       </div>
@@ -2165,7 +2165,7 @@ export default function ShuyiApp() {
                       重试翻译
                     </HaloButton>
                   ) : detailUpload &&
-                    [".epub", ".pdf"].includes(
+                    [".epub", ".pdf", ".mobi", ".azw3"].includes(
                       detailUpload.extension.toLowerCase(),
                     ) ? (
                     detailBook?.status === "translating" ||
@@ -2374,7 +2374,7 @@ export default function ShuyiApp() {
                   上传文件
                 </p>
                 <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                  文件保存在本机 uploads 目录，可通过 MCP 接口让大模型读取；上传 EPUB / PDF 会自动开始中文翻译。
+                  文件保存在本机 uploads 目录，可通过 MCP 接口让大模型读取；上传 EPUB / PDF / MOBI 会自动开始中文翻译。
                 </p>
               </div>
               <button
@@ -2430,7 +2430,7 @@ export default function ShuyiApp() {
                   {uploading ? "正在上传…" : "拖拽文件到这里，或点击选择文件"}
                 </p>
                 <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
-                  支持文本、Markdown、JSON、CSV、PDF、DOCX、图片等格式，单文件上限 50 MB
+                  支持文本、Markdown、JSON、CSV、EPUB、PDF、MOBI、DOCX、图片等格式，单文件上限 50 MB
                 </p>
               </div>
               <HaloButton

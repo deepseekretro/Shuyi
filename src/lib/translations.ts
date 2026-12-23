@@ -4,6 +4,12 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import {
+  initKf8File,
+  initMobiFile,
+  type Kf8,
+  type Mobi,
+} from "@lingo-reader/mobi-parser";
 import { extractPdf, renderPdfCover } from "@/lib/pdf";
 import {
   isTranslatableExtension,
@@ -54,7 +60,7 @@ export interface BookRecord {
   createdAt: string;
   updatedAt: string;
   translationMode?: "model" | "google";
-  sourceType?: "epub" | "pdf";
+  sourceType?: "epub" | "pdf" | "mobi";
   coverFile?: string;
   coverMime?: string;
   currentBatch?: number[];
@@ -105,6 +111,7 @@ interface ExtractedDocument {
   pageNumber?: number;
   part?: number;
   parts?: number;
+  tocTitle?: string;
 }
 
 interface CoverImage {
@@ -118,7 +125,7 @@ interface ExtractedBook {
   author?: string;
   language?: string;
   documents: ExtractedDocument[];
-  sourceType: "epub" | "pdf";
+  sourceType: "epub" | "pdf" | "mobi";
   cover?: CoverImage;
   images?: ExtractedImage[];
 }
@@ -269,6 +276,8 @@ export async function ensureBookCover(
         cover = await renderPdfCover(uploadFilePath(upload));
       } else if (ext === ".epub") {
         cover = await extractEpubCover(uploadFilePath(upload));
+      } else if (ext === ".mobi" || ext === ".azw3") {
+        cover = await extractMobiCover(uploadFilePath(upload));
       }
     } catch (error) {
       console.error("[cover] extract failed", bookId, error);
@@ -736,8 +745,294 @@ async function extractEpub(filePath: string): Promise<{
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* MOBI / KF8 helpers                                                  */
+/* ------------------------------------------------------------------ */
+
+type MobiParser = Mobi | Kf8;
+
+interface MobiTocNode {
+  label: string;
+  href: string;
+  children?: MobiTocNode[];
+}
+
+async function openMobiParser(filePath: string, resourceDir: string): Promise<MobiParser> {
+  let version: number | null = null;
+  try {
+    const handle = await fs.open(filePath, "r");
+    try {
+      const head = Buffer.alloc(86);
+      const { bytesRead } = await handle.read(head, 0, head.length, 0);
+      if (bytesRead >= 86) {
+        const numRecords = head.readUInt16BE(76);
+        const firstRecord = head.readUInt32BE(78);
+        if (numRecords > 0 && firstRecord > 0) {
+          const recordHead = Buffer.alloc(24);
+          const read = await handle.read(recordHead, 0, recordHead.length, firstRecord + 16);
+          if (
+            read.bytesRead >= 24 &&
+            recordHead.subarray(0, 4).toString("latin1") === "MOBI"
+          ) {
+            version = recordHead.readUInt32BE(20);
+          }
+        }
+      }
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    // Fall back to trying both parsers below.
+  }
+  const preferKf8 = version !== null && version >= 8;
+  try {
+    return preferKf8
+      ? await initKf8File(filePath, resourceDir)
+      : await initMobiFile(filePath, resourceDir);
+  } catch (error) {
+    try {
+      return preferKf8
+        ? await initMobiFile(filePath, resourceDir)
+        : await initKf8File(filePath, resourceDir);
+    } catch {
+      throw error;
+    }
+  }
+}
+
+function mobiMetadataFields(metadata: {
+  title?: string;
+  author?: string[];
+  language?: string;
+}): { title: string; author?: string; language?: string } {
+  const title = decodeEntities(String(metadata.title ?? "")).trim() || "Untitled Book";
+  const author =
+    (metadata.author ?? [])
+      .map((name) => decodeEntities(String(name ?? "")).trim())
+      .filter(Boolean)
+      .join(", ") || undefined;
+  const rawLanguage = decodeEntities(String(metadata.language ?? "")).trim();
+  const language = rawLanguage && rawLanguage !== "unknown" ? rawLanguage : undefined;
+  return { title, author, language };
+}
+
+function coverFromFile(filePath: string, data: Buffer): CoverImage {
+  const ext = path.extname(filePath).toLowerCase().replace(/^\./, "") || "jpg";
+  const mime = IMAGE_MIME_BY_EXT[`.${ext}`] ?? "image/jpeg";
+  return { data, ext, mime };
+}
+
+async function extractMobiCover(filePath: string): Promise<CoverImage | null> {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "shuyi-mobi-cover-"));
+  let parser: MobiParser | null = null;
+  try {
+    parser = await openMobiParser(filePath, tempDir);
+    const coverPath = parser.getCoverImage();
+    if (!coverPath) return null;
+    const root = path.resolve(tempDir);
+    const resolved = path.resolve(coverPath);
+    if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) return null;
+    const data = await fs.readFile(resolved);
+    return coverFromFile(resolved, data);
+  } catch (error) {
+    console.error("[mobi] cover extract failed", error);
+    return null;
+  } finally {
+    try {
+      parser?.destroy();
+    } catch {
+      // Ignore cleanup errors.
+    }
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+async function extractMobi(filePath: string): Promise<{
+  title: string;
+  author?: string;
+  language?: string;
+  documents: ExtractedDocument[];
+  cover?: CoverImage;
+  images: ExtractedImage[];
+}> {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "shuyi-mobi-"));
+  let parser: MobiParser | null = null;
+  try {
+    parser = await openMobiParser(filePath, tempDir);
+    const metadata = mobiMetadataFields(parser.getMetadata());
+    const spine = parser.getSpine() as Array<{
+      id: string;
+      start?: number;
+      end?: number;
+    }>;
+    const toc = parser.getToc() as MobiTocNode[];
+
+    const tocTitleById = new Map<string, string>();
+    const visitToc = (items: MobiTocNode[]) => {
+      for (const item of items ?? []) {
+        const label = decodeEntities(String(item?.label ?? ""))
+          .replace(/\s+/g, " ")
+          .trim();
+        if (label && item?.href) {
+          let chapterId: string | undefined;
+          try {
+            chapterId = parser?.resolveHref(item.href)?.id;
+          } catch {
+            // Fall back to filepos matching below.
+          }
+          if (!chapterId) {
+            const fileposMatch = /filepos:(\d+)/i.exec(item.href);
+            if (fileposMatch) {
+              const pos = Number(fileposMatch[1]);
+              const target =
+                spine.find((chapter) => {
+                  const start = chapter.start ?? 0;
+                  const end = chapter.end ?? Number.POSITIVE_INFINITY;
+                  return pos >= start && pos < end;
+                }) ??
+                spine.find((chapter) => (chapter.end ?? Number.POSITIVE_INFINITY) > pos);
+              chapterId = target?.id;
+            }
+          }
+          if (chapterId && !tocTitleById.has(chapterId)) {
+            tocTitleById.set(chapterId, label);
+          }
+        }
+        if (item?.children?.length) visitToc(item.children);
+      }
+    };
+    visitToc(toc);
+
+    const documents: ExtractedDocument[] = [];
+    const images: ExtractedImage[] = [];
+    const imageIdByFile = new Map<string, string>();
+    let leadingBlocks: ExtractedBlock[] = [];
+    const root = path.resolve(tempDir);
+    const isInside = (candidate: string) =>
+      candidate === root || candidate.startsWith(`${root}${path.sep}`);
+
+    for (const chapter of spine) {
+      let processed;
+      try {
+        processed = parser.loadChapter(chapter.id);
+      } catch (error) {
+        console.error("[mobi] chapter load failed", chapter.id, error);
+        continue;
+      }
+      if (!processed?.html) continue;
+      const blocks = extractBlocksFromXhtml(processed.html);
+      for (const block of blocks) {
+        if (block.kind !== "image" || !block.imageSrc) continue;
+        const rawSrc = block.imageSrc.split("#")[0].split("?")[0];
+        let resolved = path.isAbsolute(rawSrc)
+          ? path.resolve(rawSrc)
+          : path.resolve(tempDir, rawSrc);
+        if (!isInside(resolved)) {
+          try {
+            resolved = path.resolve(tempDir, decodeURIComponent(rawSrc));
+          } catch {
+            // keep original resolution
+          }
+        }
+        const ext = path.extname(resolved).toLowerCase();
+        const mime = IMAGE_MIME_BY_EXT[ext];
+        if (!mime || !isInside(resolved)) {
+          block.text = `[图片占位]${block.imageAlt ? ` ${block.imageAlt}` : ""}`;
+          continue;
+        }
+        try {
+          let imageId = imageIdByFile.get(resolved);
+          if (!imageId) {
+            const data = await fs.readFile(resolved);
+            imageId = `img-${String(images.length + 1).padStart(4, "0")}${ext}`;
+            images.push({ id: imageId, data, mime });
+            imageIdByFile.set(resolved, imageId);
+          }
+          block.imageId = imageId;
+          delete block.imageSrc;
+        } catch {
+          block.text = `[图片占位]${block.imageAlt ? ` ${block.imageAlt}` : ""}`;
+        }
+      }
+      if (blocks.length === 0) continue;
+      const hasText = blocks.some((block) => block.kind !== "image");
+      if (!hasText) {
+        // Image-only spine pages (cover, full-page illustrations) are merged
+        // into the adjacent chapter instead of becoming their own chapter.
+        if (documents.length > 0) {
+          documents[documents.length - 1].blocks.push(...blocks);
+        } else {
+          leadingBlocks.push(...blocks);
+        }
+        continue;
+      }
+      if (leadingBlocks.length > 0) {
+        blocks.unshift(...leadingBlocks);
+        leadingBlocks = [];
+      }
+      documents.push({
+        href: `chapter-${chapter.id}`,
+        blocks,
+        tocTitle: tocTitleById.get(chapter.id),
+      });
+    }
+    if (documents.length === 0 && leadingBlocks.length > 0) {
+      // A pure-image book still needs a document so its images are not lost.
+      documents.push({ href: "chapter-0", blocks: leadingBlocks });
+    }
+
+    let cover: CoverImage | undefined;
+    try {
+      const coverPath = parser.getCoverImage();
+      if (coverPath) {
+        const resolved = path.resolve(coverPath);
+        if (isInside(resolved)) {
+          const data = await fs.readFile(resolved);
+          cover = coverFromFile(resolved, data);
+        }
+      }
+    } catch {
+      // Cover is optional; fall back to the first extracted image below.
+    }
+    if (!cover && images.length > 0) {
+      const first = images[0];
+      const ext = path.extname(first.id).toLowerCase().replace(/^\./, "") || "jpg";
+      cover = { data: first.data, ext, mime: first.mime };
+    }
+
+    return {
+      title: metadata.title,
+      author: metadata.author,
+      language: metadata.language,
+      documents,
+      cover,
+      images,
+    };
+  } finally {
+    try {
+      parser?.destroy();
+    } catch {
+      // Ignore cleanup errors.
+    }
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+async function extractMobiBook(filePath: string): Promise<ExtractedBook> {
+  try {
+    const mobi = await extractMobi(filePath);
+    return { ...mobi, sourceType: "mobi" };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`MOBI 解析失败：${detail}`);
+  }
+}
+
 function stripBookExtension(name: string): string {
-  return String(name || "Untitled Book").replace(/\.(epub|pdf)$/i, "").trim() || "Untitled Book";
+  return (
+    String(name || "Untitled Book").replace(/\.(epub|pdf|mobi|azw3)$/i, "").trim() ||
+    "Untitled Book"
+  );
 }
 
 function splitTextToChunks(text: string, maxChars: number): string[] {
@@ -845,8 +1140,12 @@ async function extractPdfBook(filePath: string): Promise<ExtractedBook> {
 }
 
 async function extractBook(upload: UploadRecord): Promise<ExtractedBook> {
-  if (upload.extension.toLowerCase() === ".pdf") {
+  const extension = upload.extension.toLowerCase();
+  if (extension === ".pdf") {
     return extractPdfBook(uploadFilePath(upload));
+  }
+  if (extension === ".mobi" || extension === ".azw3") {
+    return extractMobiBook(uploadFilePath(upload));
   }
   const epub = await extractEpub(uploadFilePath(upload));
   return { ...epub, sourceType: "epub" };
@@ -1622,11 +1921,12 @@ export async function translateBook(
     }
 
     if (!isTranslatableExtension(upload.extension)) {
-      throw new Error("Only EPUB and PDF books can be translated right now");
+      throw new Error("Only EPUB, PDF and MOBI books can be translated right now");
     }
 
-    const sourceType: "epub" | "pdf" =
-      upload.extension.toLowerCase() === ".pdf" ? "pdf" : "epub";
+    const extension = upload.extension.toLowerCase();
+    const sourceType: "epub" | "pdf" | "mobi" =
+      extension === ".pdf" ? "pdf" : extension === ".mobi" || extension === ".azw3" ? "mobi" : "epub";
     const now = new Date().toISOString();
     const fallbackTitle = stripBookExtension(upload.name);
     const targetDir = bookDir(id);
@@ -1644,7 +1944,12 @@ export async function translateBook(
       targetLang: "zh-CN",
       status: "translating",
       progress: 0,
-      message: sourceType === "pdf" ? "正在解析 PDF 原文…" : "正在解析 EPUB 原文…",
+      message:
+        sourceType === "pdf"
+          ? "正在解析 PDF 原文…"
+          : sourceType === "mobi"
+            ? "正在解析 MOBI 原文…"
+            : "正在解析 EPUB 原文…",
       totalDocuments: 0,
       translatedDocuments: 0,
       createdAt: now,
@@ -1663,7 +1968,9 @@ export async function translateBook(
         throw new Error(
           sourceType === "pdf"
             ? "PDF 中没有可提取的文本（可能是扫描版）"
-            : "EPUB 中没有可翻译的章节",
+            : sourceType === "mobi"
+              ? "MOBI 中没有可翻译的章节"
+              : "EPUB 中没有可翻译的章节",
         );
       }
     } catch (error) {
@@ -1698,7 +2005,7 @@ export async function translateBook(
       await fs.writeFile(path.join(targetDir, sourceFile), sourceMarkdownFromDoc(doc), "utf8");
       const headingText = doc.blocks.find((block) => block.kind === "heading")?.text;
       const firstText = doc.blocks[0]?.text ?? `Chapter ${docIndex + 1}`;
-      let sourceTitle = (headingText || firstText)
+      let sourceTitle = (headingText || doc.tocTitle || firstText)
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, 120);
