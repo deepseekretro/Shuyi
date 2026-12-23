@@ -1204,10 +1204,19 @@ export default function ShuyiApp() {
     </span>
   );
 
-  const renderBookToc = (book: BookRecord) => (
-    <div className="space-y-0.5">
+  const renderBookToc = (book: BookRecord, fill = false) => (
+    <div
+      className={cn(
+        fill ? "flex h-full min-h-0 flex-col gap-0.5" : "space-y-0.5",
+      )}
+    >
       {book.sourceType === "pdf" ? (
-        <div className="mb-1 space-y-0.5 border-b border-border/50 pb-1">
+        <div
+          className={cn(
+            "mb-1 space-y-0.5 border-b border-border/50 pb-1",
+            fill && "shrink-0",
+          )}
+        >
           <button
             type="button"
             onClick={() => openPdfReader(book)}
@@ -1251,12 +1260,18 @@ export default function ShuyiApp() {
           activeFile?.path === `/library/${book.id}/toc.md`
             ? "bg-emerald-100/70 text-emerald-900"
             : "text-foreground",
+          fill && "shrink-0",
         )}
       >
         <FileText className="size-3 shrink-0 text-emerald-600" />
         目录 · toc.md
       </button>
-      <div className="vfs-scroll max-h-[min(55vh,520px)] space-y-0.5 overflow-y-auto pr-1">
+      <div
+        className={cn(
+          "vfs-scroll space-y-0.5 overflow-y-auto pr-1",
+          fill ? "min-h-0 flex-1" : "max-h-[min(55vh,520px)]",
+        )}
+      >
         {book.chapters.map((chapter) => {
           const chapterPath = `/library/${book.id}/chapters/${chapter.id}.md`;
           const active = activeFile?.path === chapterPath;
@@ -1882,13 +1897,20 @@ export default function ShuyiApp() {
               )}
             </div>
           ) : (
-          <div className="vfs-scroll min-h-0 flex-1 overflow-y-auto">
+          <div
+            className={cn(
+              "vfs-scroll min-h-0 flex-1",
+              readerOpen && readingBook && readingBook.chapters.length > 0
+                ? "flex flex-col overflow-hidden"
+                : "overflow-y-auto",
+            )}
+          >
             {readerOpen ? (
               readingBook ? (
                 readingBook.chapters.length > 0 ? (
-                  <div className="p-3">
-                    <div className="rounded-xl border border-border/70 bg-card/60">
-                      <div className="flex items-center justify-between border-b border-border/60 px-3 py-2">
+                  <div className="flex min-h-0 flex-1 flex-col p-3">
+                    <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border/70 bg-card/60">
+                      <div className="flex shrink-0 items-center justify-between border-b border-border/60 px-3 py-2">
                         <span className="text-[11px] font-semibold text-muted-foreground">
                           目录
                         </span>
@@ -1896,7 +1918,9 @@ export default function ShuyiApp() {
                           {readingBook.chapters.length} 章
                         </span>
                       </div>
-                      <div className="p-2">{renderBookToc(readingBook)}</div>
+                      <div className="flex min-h-0 flex-1 flex-col p-2">
+                        {renderBookToc(readingBook, true)}
+                      </div>
                     </div>
                   </div>
                 ) : (
