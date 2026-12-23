@@ -31,6 +31,35 @@ import {
   type UploadRecord,
 } from "@/lib/uploads";
 import { isWebhookConfigured, notifyWebhook } from "@/lib/webhook";
+import {
+  AUDIT_LIST_LIMIT,
+  CLAIM_DEFAULT_COUNT,
+  CLAIM_DEFAULT_LEASE_SECONDS,
+  CLAIM_MAX_COUNT,
+  CLAIM_MAX_LEASE_SECONDS,
+  IMAGE_WORKFLOW_FILE,
+  IMAGE_WORKFLOW_VERSION,
+  MAX_IMAGE_DIMENSION,
+  PENDING_NAMES_LIMIT,
+  RECENT_ERRORS_LIMIT,
+  RECENT_HISTORY_LIMIT,
+  appendWorkflowHistory,
+  applyBookImageStatus,
+  boundedNames,
+  clampClaimCount,
+  clampLeaseSeconds,
+  createImageWorkflowEntry,
+  isClaimExpired,
+  isLeaseActive,
+  normalizeImageWorkflowState,
+  probeImageDimensions,
+  renderCaptionImage,
+  sanitizeWorkerLabel,
+  type ImageWorkflowEntry,
+  type ImageWorkflowMode,
+  type ImageWorkflowState,
+  type ImageWorkflowStatus,
+} from "@/lib/image-workflow";
 
 const execFileAsync = promisify(execFile);
 
@@ -122,6 +151,19 @@ export interface BookImageInfo {
   mime: string;
   translated: boolean;
   skipped: boolean;
+  status?: ImageWorkflowStatus;
+  mode?: ImageWorkflowMode | null;
+  attempts?: number;
+  claimedBy?: string | null;
+  leaseExpiry?: string | null;
+  lastError?: string | null;
+  note?: string | null;
+  updatedAt?: string | null;
+  width?: number | null;
+  height?: number | null;
+  originalBackup?: boolean;
+  originalUrl?: string;
+  thumbUrl?: string;
 }
 
 export interface VfsEntry {
@@ -1928,7 +1970,7 @@ function buildTranslationPrompt(
   );
   if (imageCount > 0) {
     lines.push(
-      `${step++}. 翻译并重建插图文字：不要使用 OCR 工具。逐张调用 get_book_image（或 read_virtual_file 读取 /library/<bookId>/images/<name>）把图片直接交给多模态模型查看，识别图中所有外文文字并翻译为简体中文，重建图片时保持原图版式、配色、字体风格、图表结构、插画与装饰元素，只把外文文字替换为中文（数字、PART 01 等保留）。用图像编辑/生成工具重建后调用 save_book_image 提交 image_base64，或生成完整 SVG（使用 Noto Sans SC 字体）提交 svg；没有外文文字或已是中文的图片调用 save_book_image 并传 mark_skipped: true。直到 get_translation_job 的 pendingImages 为空。`,
+      `${step++}. 翻译并重建插图文字：不要使用 OCR 工具。先用 claim_book_images 领取待处理图片（带租约，不标记完成；可用 worker 标识并行 Agent，lease_seconds 控制租约），再逐张调用 get_book_image（original: true 可查看原图备份；或 read_virtual_file 读取 /library/<bookId>/images/<name>）把图片直接交给多模态模型查看，识别图中所有外文文字并翻译为简体中文，重建图片时保持原图版式、配色、字体风格、图表结构、插画与装饰元素，只把外文文字替换为中文（数字、PART 01 等保留）。用图像编辑/生成工具重建后调用 save_book_image 或批量 save_book_images 提交 image_base64 / svg；截图、对话框、界面等难以重建的图片使用图注模式（mode: "caption" + caption_zh 或 caption），服务器保留原图并在下方绘制中文图注栏；没有外文文字或已是中文的图片传 mark_skipped: true（或 mode: "skip"）。批量提交逐项返回成功/失败，失败项不会被标记完成；未完成可 release_book_images，租约过期后可重新领取，误改可用 restore_book_images 从 images/original/ 回滚，进度与健康检查用 get_image_workflow / audit_book_images。直到 get_translation_job 的 pendingImages 为空。`,
     );
   }
   if (book.sourceType === "pdf") {
@@ -1983,7 +2025,7 @@ async function translationRequestPayload(
     localMcpEndpoint: "http://127.0.0.1:4321/api/mcp",
     tocTranslationRequired: true,
     instructions:
-      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Call get_glossary before translating and follow the shared glossary terminology/names consistently; when you discover important names or terms, save them with update_glossary so parallel sub-agents share them. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (no OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout/style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text with mark_skipped: true. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one per suggested part), each translating its assigned chapters over MCP with read_virtual_file and save_translation_chapter; then merge titles/images and run verify_translation. For very long chapters whose full payload is too large, save with save_translation_chapter_chunk (chunk_index, total_chunks) instead of one huge save_translation_chapter call. Large MCP list/file responses are paginated (offset/limit, nextOffset/hasMore); use get_translation_job with offset/limit for big chapter/image/page lists and read_virtual_file with offset/max_chars to read long chapters in chunks. For PDF books, keep the original paragraph/heading count and order in each chapter so the wrapper can map translations back onto the original PDF layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from get_translation_job.pdf.pages or /library/<bookId>/layout.json.",
+      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Call get_glossary before translating and follow the shared glossary terminology/names consistently; when you discover important names or terms, save them with update_glossary so parallel sub-agents share them. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations, follow the resumable image workflow: claim_book_images leases pending images without marking them done (reexpired leases are reclaimable; use release_book_images to return unfinished work); feed each image directly to a multimodal model with get_book_image (original: true previews the backup; no OCR tools), translate foreign text to Simplified Chinese and rebuild preserving layout/style, or use caption mode (save_book_image mode: \"caption\" with caption_zh/caption) for screenshots/dialogs to keep the original image with a Chinese caption bar underneath. Submit results in batches with save_book_images (per-item ok/error; failed items never become done) or singly with save_book_image (image_base64, svg, or mark_skipped: true / mode: \"skip\"); inspect progress and errors with get_image_workflow and audit_book_images, and roll back accidental changes with restore_book_images. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one per suggested part), each translating its assigned chapters over MCP with read_virtual_file and save_translation_chapter; then merge titles/images and run verify_translation. For very long chapters whose full payload is too large, save with save_translation_chapter_chunk (chunk_index, total_chunks) instead of one huge save_translation_chapter call. Large MCP list/file responses are paginated (offset/limit, nextOffset/hasMore); use get_translation_job with offset/limit for big chapter/image/page lists and read_virtual_file with offset/max_chars to read long chapters in chunks. For PDF books, keep the original paragraph/heading count and order in each chapter so the wrapper can map translations back onto the original PDF layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from get_translation_job.pdf.pages or /library/<bookId>/layout.json.",
     prompt: buildTranslationPrompt(book, imageCount, pendingImageCount, glossary.entries),
   };
 }
@@ -2532,7 +2574,7 @@ export async function getTranslationJob(bookId: string): Promise<{
       ...(glossary.updatedAt ? { updatedAt: glossary.updatedAt } : {}),
     },
     instructions:
-      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Call get_glossary before translating and follow the shared glossary terminology/names consistently; when you discover important names or terms, save them with update_glossary so parallel sub-agents share them. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (do not use OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout and style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with save_book_image and mark_skipped: true. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one per suggested part), each translating its assigned chapters over MCP with read_virtual_file and save_translation_chapter; then merge titles/images and run verify_translation. For very long chapters whose full payload is too large, save with save_translation_chapter_chunk (chunk_index, total_chunks) instead of one huge save_translation_chapter call. Large MCP list/file responses are paginated (offset/limit, nextOffset/hasMore); use get_translation_job with offset/limit for big chapter/image/page lists and read_virtual_file with offset/max_chars to read long chapters in chunks. For PDF books, keep the original paragraph/heading count and order in each chapter so translations map back onto layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from pdf.pages or /library/<bookId>/layout.json.",
+      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Call get_glossary before translating and follow the shared glossary terminology/names consistently; when you discover important names or terms, save them with update_glossary so parallel sub-agents share them. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations, use the resumable batch workflow: claim_book_images leases pending images without marking them done (expired leases can be reclaimed; release_book_images returns unfinished images); inspect each with get_book_image (original: true shows the backed-up original; no OCR tools); translate foreign text to Simplified Chinese and rebuild preserving layout/style, or use caption mode (save_book_image mode: \"caption\" with caption_zh/caption) for screenshots/dialogs so the original stays on top with a clean Chinese caption bar beneath. Submit results with save_book_images (per-item ok/error; failures never mark images done) or save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true (or mode: \"skip\"). Check progress/errors with get_image_workflow and audit_book_images, and roll back accidental changes with restore_book_images (images/original/). For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one per suggested part), each translating its assigned chapters over MCP with read_virtual_file and save_translation_chapter; then merge titles/images and run verify_translation. For very long chapters whose full payload is too large, save with save_translation_chapter_chunk (chunk_index, total_chunks) instead of one huge save_translation_chapter call. Large MCP list/file responses are paginated (offset/limit, nextOffset/hasMore); use get_translation_job with offset/limit for big chapter/image/page lists and read_virtual_file with offset/max_chars to read long chapters in chunks. For PDF books, keep the original paragraph/heading count and order in each chapter so translations map back onto layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from pdf.pages or /library/<bookId>/layout.json.",
     prompt: buildTranslationPrompt(book, images.length, pendingImages.length, glossary.entries),
   };
 }
@@ -3386,36 +3428,57 @@ export function imageTranslationPrompt(book: BookRecord, name: string): string {
     "1. 识别图中所有外文文字（如韩文、英文、俄文等），结合书籍主题翻译为自然流畅的简体中文。",
     "2. 重建整张图片：保持原图的版式、配色、字体风格、图表结构、插画与装饰元素，只把外文文字替换为中文；数字、“PART 01”等编号保留。",
     "3. 用图像编辑/生成工具重建图片后，把结果以 PNG/JPEG/WebP 的 base64 传给 save_book_image 的 image_base64；也可以生成完整 SVG（需包含 width、height、viewBox，中文文字使用 font-family=\"Noto Sans SC\"，不要引用外部资源）传给 svg。",
-    "4. 如果图片没有外文文字或已经是中文，调用 save_book_image 并传 mark_skipped: true。",
-    "5. 不要修改图片文件名和图片占位路径；图片保存后会自动覆盖阅读器使用的原图（原图会备份到 images/original/）。",
-    `6. 处理完继续下一张，直到 get_translation_job 返回的 pendingImages 为空。`,
+    "4. 截图、对话框、界面等难以重建的图片可使用图注模式：调用 save_book_image 并传 mode: \"caption\" 与 caption_zh: \"中文图注\"（或直接传 caption: \"中文图注\"）；服务器会保留原图并在下方绘制干净的中文图注栏（支持 PNG/JPEG/WebP）。",
+    "5. 如果图片没有外文文字或已经是中文，调用 save_book_image 并传 mark_skipped: true（或 mode: \"skip\"）。",
+    "6. 批量处理：先用 claim_book_images 领取带租约的待处理图片列表，再用 save_book_images 一次提交多张结果（每项支持 image_base64 / svg / caption / mark_skipped，逐项返回成功或错误，失败项不会标记完成）；领取不表示完成，未完成可用 release_book_images 释放，租约过期后可被重新领取。",
+    "7. 不要修改图片文件名和图片占位路径；图片保存后会自动覆盖阅读器使用的原图（原图备份在 images/original/，可用 restore_book_images 回滚，也可用 get_book_image 的 original: true 或图片 URL ?variant=original 查看原图）。处理进度与失败原因可用 get_image_workflow / audit_book_images 查询。",
+    `8. 处理完继续下一张，直到 get_translation_job 返回的 pendingImages 为空。`,
   ].join("\n");
 }
+
+export const IMAGE_WORKFLOW_INSTRUCTIONS =
+  "Illustration workflow: call claim_book_images (count, worker, lease_seconds) to lease pending images without marking them done; inspect each with get_book_image (or original: true to view the untouched backup), rebuild foreign text with an image tool/SVG, or use caption mode for screenshots (save_book_image mode: \"caption\" + caption_zh / caption) to keep the original image and render a Chinese caption bar underneath. Submit multiple results with save_book_images (per-item ok/error, partial failures never mark items done), release unfinished leases with release_book_images, inspect progress/errors with get_image_workflow and audit_book_images, and roll back accidental changes with restore_book_images (from images/original/). Use ?variant=original and ?thumb=1&w=360 on the image route for original preview and thumbnails.";
 
 export async function listBookImages(bookIdInput: string): Promise<{
   book: BookRecord;
   images: BookImageInfo[];
   pendingImages: string[];
   imagePrompt: string;
+  workflow: {
+    counts: ReturnType<typeof buildWorkflowSummary>["counts"];
+    activeClaims: ReturnType<typeof buildWorkflowSummary>["activeClaims"];
+    expiredClaims: ReturnType<typeof buildWorkflowSummary>["expiredClaims"];
+    recentErrors: ReturnType<typeof buildWorkflowSummary>["recentErrors"];
+    modeCounts: ReturnType<typeof buildWorkflowSummary>["modeCounts"];
+  };
 }> {
   const bookId = validateBookId(String(bookIdInput || "").trim());
   const book = await readBookRecord(bookId);
   if (!book) throw new Error("Book not found");
-  const images = await collectBookImages(book);
+  const { state, images } = await loadReconciledImageWorkflow(book);
   const pendingImages = images
     .filter((image) => !image.translated && !image.skipped)
     .map((image) => image.name);
+  const summary = buildWorkflowSummary(book, images, state);
   return {
     book,
     images,
     pendingImages,
     imagePrompt: imageTranslationPrompt(book, "<image-name>"),
+    workflow: {
+      counts: summary.counts,
+      activeClaims: summary.activeClaims,
+      expiredClaims: summary.expiredClaims,
+      recentErrors: summary.recentErrors,
+      modeCounts: summary.modeCounts,
+    },
   };
 }
 
 export async function getBookImage(
   bookIdInput: string,
   imageNameInput: string,
+  options: { original?: boolean } = {},
 ): Promise<{
   book: BookRecord;
   name: string;
@@ -3426,28 +3489,35 @@ export async function getBookImage(
   translated: boolean;
   skipped: boolean;
   prompt: string;
+  variant: "translated" | "original";
+  original: boolean;
 }> {
   const bookId = validateBookId(String(bookIdInput || "").trim());
   const name = validateImageName(imageNameInput);
   const book = await readBookRecord(bookId);
   if (!book) throw new Error("Book not found");
-  const filePath = path.join(bookDir(bookId), "images", name);
+  const original = options.original === true;
+  const imagesDir = path.join(bookDir(bookId), "images");
+  const filePath = original ? path.join(imagesDir, "original", name) : path.join(imagesDir, name);
   let data: Buffer;
   try {
     data = await fs.readFile(filePath);
   } catch {
-    throw new Error(`Image not found: ${name}`);
+    throw new Error(original ? `Original image backup not found: ${name}` : `Image not found: ${name}`);
   }
+  const baseUrl = `/api/books/${bookId}/images/${encodeURIComponent(name)}`;
   return {
     book,
     name,
     filePath,
     data,
     mime: IMAGE_MIME_BY_EXT[path.extname(name).toLowerCase()] || "application/octet-stream",
-    url: `/api/books/${bookId}/images/${encodeURIComponent(name)}`,
+    url: original ? `${baseUrl}?variant=original` : baseUrl,
     translated: (book.translatedImages ?? []).includes(name),
     skipped: (book.skippedImages ?? []).includes(name),
     prompt: imageTranslationPrompt(book, name),
+    variant: original ? "original" : "translated",
+    original,
   };
 }
 
@@ -3531,65 +3601,1049 @@ async function renderRebuiltImage(
   return canvas.toBuffer("image/jpeg", 92);
 }
 
-export interface SaveBookImageInput {
-  bookId: string;
+async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await fs.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function imageWorkflowPath(bookId: string): string {
+  return path.join(bookDir(bookId), IMAGE_WORKFLOW_FILE);
+}
+
+async function readImageWorkflow(bookId: string): Promise<ImageWorkflowState> {
+  let raw: unknown = null;
+  try {
+    raw = JSON.parse(await fs.readFile(imageWorkflowPath(bookId), "utf8"));
+  } catch {
+    raw = null;
+  }
+  return normalizeImageWorkflowState(raw, bookId);
+}
+
+async function writeImageWorkflow(bookId: string, state: ImageWorkflowState): Promise<void> {
+  state.version = IMAGE_WORKFLOW_VERSION;
+  state.bookId = bookId;
+  state.updatedAt = new Date().toISOString();
+  await writeJson(imageWorkflowPath(bookId), state);
+}
+
+function imageBaseFields(bookId: string, name: string, size: number, mime: string, translated: boolean, skipped: boolean): BookImageInfo {
+  return {
+    name,
+    path: `${VFS_ROOT}/${bookId}/images/${name}`,
+    url: `/api/books/${bookId}/images/${encodeURIComponent(name)}`,
+    size,
+    mime,
+    translated,
+    skipped,
+  };
+}
+
+function decorateBookImage(image: BookImageInfo, entry: ImageWorkflowEntry, bookId: string): BookImageInfo {
+  const encoded = encodeURIComponent(image.name);
+  return {
+    ...image,
+    status: entry.status,
+    mode: entry.mode,
+    attempts: entry.attempts,
+    claimedBy: entry.claimedBy,
+    leaseExpiry: entry.leaseExpiry,
+    lastError: entry.lastError,
+    note: entry.note,
+    updatedAt: entry.updatedAt,
+    width: entry.width,
+    height: entry.height,
+    originalBackup: entry.originalBackup,
+    originalUrl: `/api/books/${bookId}/images/${encoded}?variant=original`,
+    thumbUrl: `/api/books/${bookId}/images/${encoded}?thumb=1&w=360`,
+  };
+}
+
+async function loadReconciledImageWorkflow(
+  book: BookRecord,
+): Promise<{ state: ImageWorkflowState; images: BookImageInfo[] }> {
+  const images = await collectBookImages(book);
+  const state = await readImageWorkflow(book.id);
+  const imagesDir = path.join(bookDir(book.id), "images");
+  const existingNames = new Set(images.map((image) => image.name));
+  for (const name of Object.keys(state.images)) {
+    if (!existingNames.has(name)) delete state.images[name];
+  }
+  for (let index = 0; index < images.length; index += 1) {
+    const image = images[index];
+    const entry = state.images[image.name] ?? createImageWorkflowEntry();
+    applyBookImageStatus(entry, { translated: image.translated, skipped: image.skipped });
+    entry.size = image.size;
+    entry.originalBackup = await pathExists(path.join(imagesDir, "original", image.name));
+    state.images[image.name] = entry;
+    images[index] = decorateBookImage(image, entry, book.id);
+  }
+  return { state, images };
+}
+
+interface WorkflowClaimInfo {
   name: string;
+  worker: string;
+  leaseExpiry: string;
+}
+
+function buildWorkflowSummary(
+  book: BookRecord,
+  images: BookImageInfo[],
+  state: ImageWorkflowState,
+  nowMs = Date.now(),
+) {
+  const pendingNames = images
+    .filter((image) => !image.translated && !image.skipped)
+    .map((image) => image.name);
+  const pendingSet = new Set(pendingNames);
+  const activeClaims: WorkflowClaimInfo[] = [];
+  const expiredClaims: WorkflowClaimInfo[] = [];
+  const modeCounts: Record<ImageWorkflowMode, number> = { rebuild: 0, caption: 0, skip: 0 };
+  let failed = 0;
+  for (const image of images) {
+    const entry = state.images[image.name] ?? createImageWorkflowEntry();
+    if (entry.mode) modeCounts[entry.mode] += 1;
+    if (!pendingSet.has(image.name)) continue;
+    if (entry.status === "failed") failed += 1;
+    if (entry.claimedBy) {
+      const claim = { name: image.name, worker: entry.claimedBy, leaseExpiry: entry.leaseExpiry ?? "" };
+      if (isLeaseActive(entry, nowMs)) activeClaims.push(claim);
+      else expiredClaims.push(claim);
+    }
+  }
+  const recentErrors = Object.entries(state.images)
+    .filter(([, entry]) => entry.lastError)
+    .map(([name, entry]) => ({
+      name,
+      error: entry.lastError as string,
+      attempts: entry.attempts,
+      mode: entry.mode,
+      updatedAt: entry.updatedAt,
+    }))
+    .sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")))
+    .slice(0, RECENT_ERRORS_LIMIT);
+  const recentHistory = Object.entries(state.images)
+    .flatMap(([name, entry]) => entry.history.map((item) => ({ name, ...item })))
+    .sort((a, b) => String(b.at ?? "").localeCompare(String(a.at ?? "")))
+    .slice(0, RECENT_HISTORY_LIMIT);
+  const pending = boundedNames(pendingNames, PENDING_NAMES_LIMIT);
+  const counts = {
+    total: images.length,
+    pending: pendingNames.length,
+    rebuilt: images.filter((image) => image.translated).length,
+    skipped: images.filter((image) => image.skipped).length,
+    claimed: activeClaims.length,
+    failed,
+  };
+  return {
+    counts,
+    summary: counts,
+    pending,
+    activeClaims,
+    expiredClaims,
+    recentErrors,
+    recentHistory,
+    modeCounts,
+    book,
+  };
+}
+
+export interface ClaimBookImagesInput {
+  bookId: string;
+  count?: number;
+  worker?: string;
+  leaseSeconds?: number;
+  includePrompt?: boolean;
+}
+
+export async function claimBookImages(input: ClaimBookImagesInput) {
+  const bookId = validateBookId(String(input.bookId || "").trim());
+  const requestedCount = clampClaimCount(input.count ?? CLAIM_DEFAULT_COUNT);
+  const worker = sanitizeWorkerLabel(input.worker);
+  const leaseSeconds = clampLeaseSeconds(input.leaseSeconds ?? CLAIM_DEFAULT_LEASE_SECONDS);
+  return withBookLock(bookId, async () => {
+    if (cancelledBookIds.has(bookId)) throw new Error("Book was deleted");
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+    const { state, images } = await loadReconciledImageWorkflow(book);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const leaseExpiry = new Date(nowMs + leaseSeconds * 1000).toISOString();
+    const eligible = images.filter((image) => {
+      if (image.translated || image.skipped) return false;
+      const entry = state.images[image.name];
+      if (!entry || !entry.claimedBy) return true;
+      return !isLeaseActive(entry, nowMs);
+    });
+    const picked = eligible.slice(0, requestedCount);
+    const claimed = picked.map((image) => {
+      const entry = state.images[image.name] ?? createImageWorkflowEntry();
+      const previousError = entry.lastError;
+      entry.claimedBy = worker;
+      entry.leaseExpiry = leaseExpiry;
+      entry.updatedAt = nowIso;
+      appendWorkflowHistory(entry, {
+        at: nowIso,
+        action: "claim",
+        status: entry.status,
+        worker,
+        note: `lease ${leaseSeconds}s`,
+      });
+      state.images[image.name] = entry;
+      return {
+        name: image.name,
+        url: image.url,
+        originalUrl: `/api/books/${bookId}/images/${encodeURIComponent(image.name)}?variant=original`,
+        mime: image.mime,
+        size: image.size,
+        status: entry.status,
+        attempts: entry.attempts,
+        previousError,
+        prompt: imageTranslationPrompt(book, image.name),
+      };
+    });
+    if (claimed.length > 0) await writeImageWorkflow(bookId, state);
+    const summary = buildWorkflowSummary(book, images, state, nowMs);
+    const claimedNames = claimed.map((item) => item.name);
+    return {
+      ok: true,
+      bookId,
+      worker,
+      count: claimed.length,
+      claimedNames,
+      claimed,
+      leaseSeconds,
+      leaseExpiry: claimed.length > 0 ? leaseExpiry : null,
+      pendingImagesRemaining: Math.max(0, summary.counts.pending - summary.activeClaims.length),
+      pendingImages: summary.pending.items,
+      pendingImagesTotal: summary.pending.total,
+      pendingImagesTruncated: summary.pending.truncated,
+      summary: summary.counts,
+      activeClaims: summary.activeClaims,
+      expiredClaims: summary.expiredClaims,
+      nextSteps:
+        "Inspect each claimed image with get_book_image (original: true previews the untouched backup), rebuild or caption it, then submit with save_book_images (or save_book_image); release unfinished names with release_book_images. Claiming never marks images done; expired leases may be reclaimed by another worker.",
+      ...(input.includePrompt
+        ? {
+            imagePrompt: imageTranslationPrompt(book, "<image-name>"),
+            instructions: IMAGE_WORKFLOW_INSTRUCTIONS,
+          }
+        : {}),
+    };
+  });
+}
+
+export interface ReleaseBookImagesInput {
+  bookId: string;
+  names?: string[];
+  all?: boolean;
+  worker?: string;
+}
+
+export async function releaseBookImages(input: ReleaseBookImagesInput) {
+  const bookId = validateBookId(String(input.bookId || "").trim());
+  const rawNames = Array.isArray(input.names)
+    ? input.names
+    : typeof input.names === "string"
+      ? [input.names]
+      : [];
+  const all = input.all === true;
+  if (!all && rawNames.length === 0) throw new Error("Provide 'names' or all: true");
+  const worker = input.worker ? sanitizeWorkerLabel(input.worker) : null;
+  return withBookLock(bookId, async () => {
+    if (cancelledBookIds.has(bookId)) throw new Error("Book was deleted");
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+    const { state, images } = await loadReconciledImageWorkflow(book);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const existingNames = new Set(images.map((image) => image.name));
+    let targetNames: string[];
+    if (all) {
+      targetNames = images
+        .map((image) => image.name)
+        .filter((name) => {
+          const entry = state.images[name];
+          return Boolean(entry?.claimedBy && (!worker || entry.claimedBy === worker));
+        });
+    } else {
+      targetNames = Array.from(new Set(rawNames.map((name) => validateImageName(String(name || "").trim()))));
+    }
+    const releasedNames: string[] = [];
+    const notReleased: Array<{ name: string; reason: string }> = [];
+    for (const name of targetNames) {
+      const entry = state.images[name];
+      if (!existingNames.has(name)) {
+        notReleased.push({ name, reason: "Image not found" });
+        continue;
+      }
+      if (!entry || !entry.claimedBy) {
+        notReleased.push({ name, reason: "Not currently claimed" });
+        continue;
+      }
+      if (worker && entry.claimedBy !== worker) {
+        notReleased.push({ name, reason: `Claimed by ${entry.claimedBy}` });
+        continue;
+      }
+      entry.claimedBy = null;
+      entry.leaseExpiry = null;
+      entry.updatedAt = nowIso;
+      appendWorkflowHistory(entry, {
+        at: nowIso,
+        action: "release",
+        status: entry.status,
+        ...(worker ? { worker } : {}),
+      });
+      state.images[name] = entry;
+      releasedNames.push(name);
+    }
+    if (releasedNames.length > 0) await writeImageWorkflow(bookId, state);
+    const summary = buildWorkflowSummary(book, images, state, nowMs);
+    return {
+      ok: true,
+      bookId,
+      releasedCount: releasedNames.length,
+      releasedNames,
+      notReleased,
+      pendingImages: summary.pending.items,
+      pendingImagesTotal: summary.pending.total,
+      pendingImagesTruncated: summary.pending.truncated,
+      summary: summary.counts,
+      activeClaims: summary.activeClaims,
+      expiredClaims: summary.expiredClaims,
+    };
+  });
+}
+
+export interface SaveBookImagesItemInput {
+  name?: string;
   imageBase64?: string;
   svg?: string;
   markSkipped?: boolean;
+  caption?: string;
+  captionZh?: string;
+  mode?: string;
+  worker?: string;
+}
+
+export interface SaveBookImageInput extends SaveBookImagesItemInput {
+  bookId: string;
+  name: string;
+}
+
+function resolveSaveImageMode(input: SaveBookImagesItemInput): {
+  mode: ImageWorkflowMode;
+  caption?: string;
+} {
+  const rawMode = typeof input.mode === "string" ? input.mode.trim().toLowerCase() : "";
+  if (rawMode && rawMode !== "rebuild" && rawMode !== "caption" && rawMode !== "skip") {
+    throw new Error("Invalid image mode; use rebuild, caption or skip");
+  }
+  const captionRaw =
+    typeof input.caption === "string"
+      ? input.caption
+      : typeof input.captionZh === "string"
+        ? input.captionZh
+        : "";
+  const caption = captionRaw.trim();
+  if (input.markSkipped === true || rawMode === "skip") return { mode: "skip" };
+  if (rawMode === "caption" || caption) {
+    if (!caption) {
+      throw new Error("Caption text is required when mode is caption (provide caption or caption_zh)");
+    }
+    return { mode: "caption", caption };
+  }
+  return { mode: "rebuild" };
+}
+
+async function attemptSaveBookImageLocked(
+  book: BookRecord,
+  state: ImageWorkflowState,
+  images: BookImageInfo[],
+  raw: SaveBookImagesItemInput,
+  defaultWorker?: string,
+): Promise<{ image: BookImageInfo; mode: ImageWorkflowMode; entry: ImageWorkflowEntry }> {
+  const name = validateImageName(String(raw.name || "").trim());
+  const imagesDir = path.join(bookDir(book.id), "images");
+  const targetPath = path.join(imagesDir, name);
+  if (!(await pathExists(targetPath))) throw new Error(`Image not found: ${name}`);
+  const originalPath = path.join(imagesDir, "original", name);
+  const ext = path.extname(name).toLowerCase();
+  const nowIso = new Date().toISOString();
+  const entry = state.images[name] ?? createImageWorkflowEntry();
+  applyBookImageStatus(entry, {
+    translated: (book.translatedImages ?? []).includes(name),
+    skipped: (book.skippedImages ?? []).includes(name),
+  });
+  let resolved: { mode: ImageWorkflowMode; caption?: string };
+  try {
+    resolved = resolveSaveImageMode(raw);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    entry.attempts += 1;
+    entry.lastError = message;
+    if (!(book.translatedImages ?? []).includes(name) && !(book.skippedImages ?? []).includes(name)) {
+      entry.status = "failed";
+    }
+    entry.updatedAt = nowIso;
+    appendWorkflowHistory(entry, {
+      at: nowIso,
+      action: "fail",
+      worker: raw.worker ?? defaultWorker ?? null,
+      error: message,
+    });
+    state.images[name] = entry;
+    throw error;
+  }
+  const mode = resolved.mode;
+  const worker = raw.worker ?? defaultWorker;
+  try {
+    let outputSize: number | null = null;
+    let imageDims: { width: number; height: number } | null = null;
+    let note: string | null = null;
+    if (mode === "skip") {
+      book.skippedImages = Array.from(new Set([...(book.skippedImages ?? []), name]));
+      book.translatedImages = (book.translatedImages ?? []).filter((item) => item !== name);
+    } else if (mode === "caption") {
+      const caption = resolved.caption as string;
+      const source = (await pathExists(originalPath))
+        ? await fs.readFile(originalPath)
+        : await fs.readFile(targetPath);
+      const rendered = await renderCaptionImage({ source, caption, ext });
+      await fs.mkdir(path.dirname(originalPath), { recursive: true });
+      if (!(await pathExists(originalPath))) await fs.copyFile(targetPath, originalPath);
+      const tmpPath = `${targetPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+      await fs.writeFile(tmpPath, rendered.data);
+      await fs.rename(tmpPath, targetPath);
+      outputSize = rendered.data.length;
+      imageDims = { width: rendered.width, height: rendered.height };
+      note = `caption: ${caption.slice(0, 200)}`;
+      book.translatedImages = Array.from(new Set([...(book.translatedImages ?? []), name]));
+      book.skippedImages = (book.skippedImages ?? []).filter((item) => item !== name);
+    } else {
+      const output = await renderRebuiltImage(
+        { svg: raw.svg, imageBase64: raw.imageBase64 },
+        ext,
+      );
+      await fs.mkdir(path.dirname(originalPath), { recursive: true });
+      if (!(await pathExists(originalPath))) await fs.copyFile(targetPath, originalPath);
+      const tmpPath = `${targetPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+      await fs.writeFile(tmpPath, output);
+      await fs.rename(tmpPath, targetPath);
+      outputSize = output.length;
+      imageDims = await probeImageDimensions(output);
+      book.translatedImages = Array.from(new Set([...(book.translatedImages ?? []), name]));
+      book.skippedImages = (book.skippedImages ?? []).filter((item) => item !== name);
+    }
+    book.updatedAt = nowIso;
+    const stat = await fs.stat(targetPath).catch(() => null);
+    if (!imageDims && stat && stat.size > 0) {
+      const bytes = await fs.readFile(targetPath).catch(() => null);
+      if (bytes) imageDims = await probeImageDimensions(bytes);
+    }
+    entry.status = mode === "skip" ? "skipped" : "rebuilt";
+    entry.mode = mode;
+    entry.attempts += 1;
+    entry.lastError = null;
+    entry.note = note;
+    entry.claimedBy = null;
+    entry.leaseExpiry = null;
+    entry.updatedAt = nowIso;
+    entry.size = outputSize ?? stat?.size ?? null;
+    entry.width = imageDims?.width ?? entry.width;
+    entry.height = imageDims?.height ?? entry.height;
+    entry.originalBackup = await pathExists(originalPath);
+    appendWorkflowHistory(entry, {
+      at: nowIso,
+      action: mode === "skip" ? "skip" : "save",
+      status: entry.status,
+      mode,
+      ...(worker ? { worker } : {}),
+      ...(note ? { note } : {}),
+    });
+    state.images[name] = entry;
+    const index = images.findIndex((image) => image.name === name);
+    let savedImage: BookImageInfo;
+    if (index >= 0) {
+      const base: BookImageInfo = {
+        ...images[index],
+        translated: (book.translatedImages ?? []).includes(name),
+        skipped: (book.skippedImages ?? []).includes(name),
+        size: entry.size ?? images[index].size,
+      };
+      images[index] = decorateBookImage(base, entry, book.id);
+      savedImage = images[index];
+    } else {
+      savedImage = decorateBookImage(
+        imageBaseFields(
+          book.id,
+          name,
+          entry.size ?? 0,
+          IMAGE_MIME_BY_EXT[ext] || "application/octet-stream",
+          (book.translatedImages ?? []).includes(name),
+          (book.skippedImages ?? []).includes(name),
+        ),
+        entry,
+        book.id,
+      );
+    }
+    return { image: savedImage, mode, entry };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    entry.attempts += 1;
+    entry.lastError = message;
+    if (!(book.translatedImages ?? []).includes(name) && !(book.skippedImages ?? []).includes(name)) {
+      entry.status = "failed";
+      entry.mode = mode;
+    }
+    entry.claimedBy = null;
+    entry.leaseExpiry = null;
+    entry.updatedAt = nowIso;
+    appendWorkflowHistory(entry, {
+      at: nowIso,
+      action: "fail",
+      mode,
+      ...(worker ? { worker } : {}),
+      error: message,
+    });
+    entry.originalBackup = await pathExists(originalPath);
+    state.images[name] = entry;
+    const index = images.findIndex((image) => image.name === name);
+    if (index >= 0) images[index] = decorateBookImage(images[index], entry, book.id);
+    throw error;
+  }
 }
 
 export async function saveBookImage(input: SaveBookImageInput): Promise<{
   book: BookRecord;
   image: BookImageInfo;
   pendingImages: string[];
+  mode: ImageWorkflowMode;
 }> {
   const bookId = validateBookId(String(input.bookId || "").trim());
-  const name = validateImageName(input.name);
+  validateImageName(input.name);
   return withBookLock(bookId, async () => {
     if (cancelledBookIds.has(bookId)) throw new Error("Book was deleted");
     const book = await readBookRecord(bookId);
     if (!book) throw new Error("Book not found");
-    const imagesDir = path.join(bookDir(bookId), "images");
-    const targetPath = path.join(imagesDir, name);
+    const { state, images } = await loadReconciledImageWorkflow(book);
     try {
-      await fs.access(targetPath);
-    } catch {
-      throw new Error(`Image not found: ${name}`);
-    }
-    const originalPath = path.join(imagesDir, "original", name);
-    if (input.markSkipped) {
-      book.skippedImages = Array.from(new Set([...(book.skippedImages ?? []), name]));
-      book.translatedImages = (book.translatedImages ?? []).filter((item) => item !== name);
-    } else {
-      const ext = path.extname(name).toLowerCase();
-      const output = await renderRebuiltImage(
-        { svg: input.svg, imageBase64: input.imageBase64 },
-        ext,
-      );
-      await fs.mkdir(path.dirname(originalPath), { recursive: true });
+      const result = await attemptSaveBookImageLocked(book, state, images, input, input.worker);
+      await writeJson(path.join(bookDir(bookId), "book.json"), book);
+      await writeImageWorkflow(bookId, state);
+      return {
+        book,
+        image: result.image,
+        pendingImages: images
+          .filter((item) => !item.translated && !item.skipped)
+          .map((item) => item.name),
+        mode: result.mode,
+      };
+    } catch (error) {
+      let safeName: string | null = null;
       try {
-        await fs.access(originalPath);
+        safeName = validateImageName(input.name);
       } catch {
-        await fs.copyFile(targetPath, originalPath);
+        safeName = null;
       }
-      const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-      await fs.writeFile(tmpPath, output);
-      await fs.rename(tmpPath, targetPath);
-      book.translatedImages = Array.from(new Set([...(book.translatedImages ?? []), name]));
-      book.skippedImages = (book.skippedImages ?? []).filter((item) => item !== name);
+      if (safeName && state.images[safeName]) {
+        await writeImageWorkflow(bookId, state).catch(() => undefined);
+      }
+      throw error;
     }
-    book.updatedAt = new Date().toISOString();
-    await writeJson(path.join(bookDir(bookId), "book.json"), book);
-    const images = await collectBookImages(book);
-    const image = images.find((item) => item.name === name);
-    if (!image) throw new Error(`Image not found: ${name}`);
+  });
+}
+
+export async function saveBookImages(input: {
+  bookId: string;
+  items: SaveBookImagesItemInput[];
+  worker?: string;
+}) {
+  const bookId = validateBookId(String(input.bookId || "").trim());
+  if (!Array.isArray(input.items) || input.items.length === 0) {
+    throw new Error("Provide a non-empty 'items' array");
+  }
+  return withBookLock(bookId, async () => {
+    if (cancelledBookIds.has(bookId)) throw new Error("Book was deleted");
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+    const { state, images } = await loadReconciledImageWorkflow(book);
+    const existingNames = new Set(images.map((image) => image.name));
+    const results: Array<Record<string, unknown>> = [];
+    let savedCount = 0;
+    let failedCount = 0;
+    let stateChanged = false;
+    for (const rawItem of input.items) {
+      const source =
+        rawItem && typeof rawItem === "object"
+          ? (rawItem as Record<string, unknown>)
+          : {};
+      const item: SaveBookImagesItemInput = {
+        name: typeof source.name === "string" ? source.name : "",
+        imageBase64:
+          typeof source.imageBase64 === "string"
+            ? source.imageBase64
+            : typeof source.image_base64 === "string"
+              ? source.image_base64
+              : undefined,
+        svg: typeof source.svg === "string" ? source.svg : undefined,
+        markSkipped: source.markSkipped === true || source.mark_skipped === true,
+        caption: typeof source.caption === "string" ? source.caption : undefined,
+        captionZh:
+          typeof source.captionZh === "string"
+            ? source.captionZh
+            : typeof source.caption_zh === "string"
+              ? source.caption_zh
+              : undefined,
+        mode: typeof source.mode === "string" ? source.mode : undefined,
+        worker: typeof source.worker === "string" ? source.worker : undefined,
+      };
+      const rawName = String(item.name ?? "").trim();
+      let name: string;
+      try {
+        name = validateImageName(rawName);
+      } catch (error) {
+        failedCount += 1;
+        results.push({
+          name: rawName || null,
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        continue;
+      }
+      if (!existingNames.has(name)) {
+        failedCount += 1;
+        results.push({ name, ok: false, error: `Image not found: ${name}` });
+        continue;
+      }
+      let attemptedMode: ImageWorkflowMode | null = null;
+      try {
+        attemptedMode = resolveSaveImageMode(item).mode;
+      } catch {
+        attemptedMode = null;
+      }
+      try {
+        const result = await attemptSaveBookImageLocked(
+          book,
+          state,
+          images,
+          { ...item, name },
+          input.worker,
+        );
+        await writeJson(path.join(bookDir(bookId), "book.json"), book);
+        stateChanged = true;
+        savedCount += 1;
+        results.push({
+          name,
+          ok: true,
+          mode: result.mode,
+          status: result.entry.status,
+          image: result.image,
+        });
+      } catch (error) {
+        stateChanged = true;
+        failedCount += 1;
+        results.push({
+          name,
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+          ...(attemptedMode ? { mode: attemptedMode } : {}),
+        });
+      }
+      await writeImageWorkflow(bookId, state);
+    }
+    if (stateChanged) await writeImageWorkflow(bookId, state);
+    const summary = buildWorkflowSummary(book, images, state);
     return {
-      book,
-      image,
-      pendingImages: images
-        .filter((item) => !item.translated && !item.skipped)
-        .map((item) => item.name),
+      ok: true,
+      bookId,
+      savedCount,
+      failedCount,
+      partial: failedCount > 0,
+      results,
+      imagesTranslated: (book.translatedImages ?? []).length,
+      imagesSkipped: (book.skippedImages ?? []).length,
+      pendingImages: summary.pending.items,
+      pendingImagesTotal: summary.pending.total,
+      pendingImagesTruncated: summary.pending.truncated,
+      summary: summary.counts,
+    };
+  });
+}
+
+export interface RestoreBookImagesInput {
+  bookId: string;
+  names?: string[];
+  all?: boolean;
+  asSkipped?: boolean;
+  markSkipped?: boolean;
+  worker?: string;
+}
+
+export async function restoreBookImages(input: RestoreBookImagesInput) {
+  const bookId = validateBookId(String(input.bookId || "").trim());
+  const rawNames = Array.isArray(input.names)
+    ? input.names
+    : typeof input.names === "string"
+      ? [input.names]
+      : [];
+  const all = input.all === true;
+  if (!all && rawNames.length === 0) throw new Error("Provide 'names' or all: true");
+  const asSkipped = input.asSkipped === true || input.markSkipped === true;
+  const worker = input.worker ? sanitizeWorkerLabel(input.worker) : null;
+  return withBookLock(bookId, async () => {
+    if (cancelledBookIds.has(bookId)) throw new Error("Book was deleted");
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+    const { state, images } = await loadReconciledImageWorkflow(book);
+    const imagesDir = path.join(bookDir(bookId), "images");
+    let targetNames: string[];
+    if (all) {
+      const translated = new Set(book.translatedImages ?? []);
+      const set = new Set<string>();
+      for (const image of images) {
+        if (await pathExists(path.join(imagesDir, "original", image.name))) set.add(image.name);
+      }
+      for (const name of translated) {
+        if (typeof name === "string" && name) set.add(name);
+      }
+      for (const image of images) {
+        if (translated.has(image.name)) set.add(image.name);
+      }
+      targetNames = Array.from(set);
+    } else {
+      targetNames = Array.from(new Set(rawNames.map((name) => validateImageName(String(name || "").trim()))));
+    }
+    const nowIso = new Date().toISOString();
+    const restoredNames: string[] = [];
+    const failed: Array<{ name: string; error: string }> = [];
+    const results: Array<Record<string, unknown>> = [];
+    let bookChanged = false;
+    let stateChanged = false;
+    for (const name of targetNames) {
+      let backupPath: string;
+      try {
+        validateImageName(name);
+        backupPath = path.join(imagesDir, "original", name);
+      } catch (error) {
+        failed.push({ name, error: error instanceof Error ? error.message : String(error) });
+        results.push({ name, ok: false, error: "Invalid image name" });
+        continue;
+      }
+      if (!(await pathExists(backupPath))) {
+        const error = `Original backup not found: images/original/${name}`;
+        failed.push({ name, error });
+        results.push({ name, ok: false, error });
+        continue;
+      }
+      try {
+        const targetPath = path.join(imagesDir, name);
+        await fs.mkdir(path.dirname(targetPath), { recursive: true });
+        const tmpPath = `${targetPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+        await fs.copyFile(backupPath, tmpPath);
+        await fs.rename(tmpPath, targetPath);
+        book.translatedImages = (book.translatedImages ?? []).filter((item) => item !== name);
+        book.skippedImages = (book.skippedImages ?? []).filter((item) => item !== name);
+        if (asSkipped) {
+          book.skippedImages = Array.from(new Set([...book.skippedImages, name]));
+        }
+        book.updatedAt = nowIso;
+        bookChanged = true;
+        const entry = state.images[name] ?? createImageWorkflowEntry();
+        entry.status = asSkipped ? "skipped" : "pending";
+        entry.mode = asSkipped ? "skip" : null;
+        entry.claimedBy = null;
+        entry.leaseExpiry = null;
+        entry.lastError = null;
+        entry.note = "Restored original from images/original/";
+        entry.updatedAt = nowIso;
+        entry.originalBackup = true;
+        const stat = await fs.stat(targetPath).catch(() => null);
+        entry.size = stat?.size ?? null;
+        const bytes = await fs.readFile(targetPath).catch(() => null);
+        const dims = bytes ? await probeImageDimensions(bytes) : null;
+        if (dims) {
+          entry.width = dims.width;
+          entry.height = dims.height;
+        }
+        appendWorkflowHistory(entry, {
+          at: nowIso,
+          action: "restore",
+          status: entry.status,
+          mode: entry.mode,
+          ...(worker ? { worker } : {}),
+          note: asSkipped ? "restored original and marked skipped" : "restored original to pending",
+        });
+        state.images[name] = entry;
+        stateChanged = true;
+        const index = images.findIndex((image) => image.name === name);
+        if (index >= 0) {
+          images[index] = decorateBookImage(
+            {
+              ...images[index],
+              translated: false,
+              skipped: asSkipped,
+              size: entry.size ?? images[index].size,
+            },
+            entry,
+            bookId,
+          );
+        }
+        restoredNames.push(name);
+        results.push({ name, ok: true, status: entry.status, mode: entry.mode });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        failed.push({ name, error: message });
+        results.push({ name, ok: false, error: message });
+      }
+    }
+    if (bookChanged) await writeJson(path.join(bookDir(bookId), "book.json"), book);
+    if (stateChanged) await writeImageWorkflow(bookId, state);
+    const summary = buildWorkflowSummary(book, images, state);
+    return {
+      ok: failed.length === 0,
+      bookId,
+      restoredCount: restoredNames.length,
+      restoredNames,
+      failed,
+      results,
+      ...(failed.length > 0
+        ? { error: failed.map((item) => `${item.name}: ${item.error}`).join("; ") }
+        : {}),
+      imagesTranslated: (book.translatedImages ?? []).length,
+      imagesSkipped: (book.skippedImages ?? []).length,
+      pendingImages: summary.pending.items,
+      pendingImagesTotal: summary.pending.total,
+      pendingImagesTruncated: summary.pending.truncated,
+      summary: summary.counts,
+    };
+  });
+}
+
+export async function getImageWorkflow(bookIdInput: string) {
+  const bookId = validateBookId(String(bookIdInput || "").trim());
+  const book = await readBookRecord(bookId);
+  if (!book) throw new Error("Book not found");
+  const { state, images } = await loadReconciledImageWorkflow(book);
+  const summary = buildWorkflowSummary(book, images, state);
+  return {
+    ok: true,
+    bookId,
+    version: state.version,
+    updatedAt: state.updatedAt,
+    counts: summary.counts,
+    summary: summary.summary,
+    activeClaims: summary.activeClaims,
+    expiredClaims: summary.expiredClaims,
+    pendingImages: summary.pending.items,
+    pendingNames: summary.pending.items,
+    pendingImagesTotal: summary.pending.total,
+    pendingImagesTruncated: summary.pending.truncated,
+    recentErrors: summary.recentErrors,
+    recentHistory: summary.recentHistory,
+    modeCounts: summary.modeCounts,
+  };
+}
+
+export async function auditBookImages(bookIdInput: string) {
+  const bookId = validateBookId(String(bookIdInput || "").trim());
+  return withBookLock(bookId, async () => {
+    if (cancelledBookIds.has(bookId)) throw new Error("Book was deleted");
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+    const { state, images } = await loadReconciledImageWorkflow(book);
+    const imagesDir = path.join(bookDir(bookId), "images");
+    const nowMs = Date.now();
+    const checkedAt = new Date(nowMs).toISOString();
+    const imageNames = new Set(images.map((image) => image.name));
+    const translatedList = Array.from(new Set(book.translatedImages ?? []));
+    const skippedList = Array.from(new Set(book.skippedImages ?? []));
+    const skippedSet = new Set(skippedList);
+    const pendingSet = new Set(
+      images.filter((image) => !image.translated && !image.skipped).map((image) => image.name),
+    );
+    const translatedFilesMissing: string[] = [];
+    const unreadableImages: string[] = [];
+    const zeroByteImages: string[] = [];
+    const backupMissingForRebuilt: string[] = [];
+    const backupsPresentForRebuilt: string[] = [];
+    const invalidDimensions: Array<{ name: string; width?: number; height?: number; reason: string }> = [];
+    const translatedSkippedOverlap = translatedList.filter((name) => skippedSet.has(name));
+    const staleClaims: Array<{
+      name: string;
+      claimedBy: string;
+      leaseExpiry: string | null;
+      reason: string;
+    }> = [];
+    const fileChecks: Array<{
+      name: string;
+      size: number;
+      mime: string;
+      width: number | null;
+      height: number | null;
+      valid: boolean;
+      translated: boolean;
+      skipped: boolean;
+      originalBackup: boolean;
+    }> = [];
+
+    for (const name of translatedList) {
+      if (!imageNames.has(name)) translatedFilesMissing.push(name);
+      let safe = false;
+      try {
+        validateImageName(name);
+        safe = true;
+      } catch {
+        safe = false;
+      }
+      const backupExists = safe
+        ? await pathExists(path.join(imagesDir, "original", name))
+        : false;
+      if (backupExists) backupsPresentForRebuilt.push(name);
+      else backupMissingForRebuilt.push(name);
+    }
+
+    for (const image of images) {
+      const targetPath = path.join(imagesDir, image.name);
+      let data: Buffer | null = null;
+      try {
+        data = await fs.readFile(targetPath);
+      } catch {
+        data = null;
+      }
+      const entry = state.images[image.name] ?? createImageWorkflowEntry();
+      const originalBackup = await pathExists(path.join(imagesDir, "original", image.name));
+      let width: number | null = null;
+      let height: number | null = null;
+      let valid = false;
+      if (!data) {
+        unreadableImages.push(image.name);
+      } else if (data.length <= 0) {
+        zeroByteImages.push(image.name);
+      } else {
+        const dims = await probeImageDimensions(data);
+        if (!dims) {
+          unreadableImages.push(image.name);
+        } else {
+          width = dims.width;
+          height = dims.height;
+          if (
+            dims.width <= 0 ||
+            dims.height <= 0 ||
+            dims.width > MAX_IMAGE_DIMENSION ||
+            dims.height > MAX_IMAGE_DIMENSION
+          ) {
+            invalidDimensions.push({
+              name: image.name,
+              width: dims.width,
+              height: dims.height,
+              reason: `outside 1..${MAX_IMAGE_DIMENSION}px`,
+            });
+          } else {
+            valid = true;
+          }
+        }
+      }
+      entry.size = data ? data.length : 0;
+      entry.width = width ?? entry.width;
+      entry.height = height ?? entry.height;
+      entry.originalBackup = originalBackup;
+      state.images[image.name] = entry;
+      fileChecks.push({
+        name: image.name,
+        size: data ? data.length : 0,
+        mime: image.mime,
+        width,
+        height,
+        valid,
+        translated: image.translated,
+        skipped: image.skipped,
+        originalBackup,
+      });
+    }
+
+    for (const [name, entry] of Object.entries(state.images)) {
+      if (!entry.claimedBy) continue;
+      if (!pendingSet.has(name)) {
+        staleClaims.push({
+          name,
+          claimedBy: entry.claimedBy,
+          leaseExpiry: entry.leaseExpiry,
+          reason: imageNames.has(name)
+            ? "image is already translated, skipped or not pending"
+            : "claimed image no longer exists",
+        });
+      } else if (isClaimExpired(entry, nowMs)) {
+        staleClaims.push({
+          name,
+          claimedBy: entry.claimedBy,
+          leaseExpiry: entry.leaseExpiry,
+          reason: entry.leaseExpiry ? "lease expired" : "missing lease expiry",
+        });
+      }
+    }
+
+    const issues: string[] = [];
+    for (const name of translatedFilesMissing) {
+      issues.push(`Translated image file missing: ${name}`);
+    }
+    for (const name of unreadableImages) issues.push(`Image is unreadable/corrupt: ${name}`);
+    for (const name of zeroByteImages) issues.push(`Image is zero-byte: ${name}`);
+    for (const name of backupMissingForRebuilt) {
+      issues.push(`Original backup missing for rebuilt image: ${name}`);
+    }
+    for (const name of translatedSkippedOverlap) {
+      issues.push(`Image listed as both translated and skipped: ${name}`);
+    }
+    for (const item of invalidDimensions) {
+      issues.push(`Image has invalid dimensions: ${item.name} (${item.reason})`);
+    }
+    for (const item of staleClaims) {
+      issues.push(`Stale claim on ${item.name}: ${item.reason} (${item.claimedBy})`);
+    }
+
+    if (images.length > 0 || (await pathExists(imageWorkflowPath(bookId)))) {
+      await writeImageWorkflow(bookId, state);
+    }
+    const summary = buildWorkflowSummary(book, images, state, nowMs);
+    const boundedIssues = issues.slice(0, AUDIT_LIST_LIMIT);
+    const audit = {
+      ok: issues.length === 0,
+      issues: boundedIssues,
+      issuesTotal: issues.length,
+      issuesTruncated: issues.length > boundedIssues.length,
+      pendingImages: summary.pending.items,
+      pendingImagesTotal: summary.pending.total,
+      pendingImagesTruncated: summary.pending.truncated,
+      translatedFilesMissing,
+      unreadableImages,
+      zeroByteImages,
+      backupMissingForRebuilt,
+      backupsPresentForRebuilt,
+      translatedSkippedOverlap,
+      invalidDimensions,
+      staleClaims,
+      fileChecks,
+    };
+    return {
+      ok: audit.ok,
+      bookId,
+      checkedAt,
+      summary: summary.counts,
+      counts: summary.counts,
+      pendingImages: summary.pending.items,
+      pendingImagesTotal: summary.pending.total,
+      pendingImagesTruncated: summary.pending.truncated,
+      activeClaims: summary.activeClaims,
+      expiredClaims: summary.expiredClaims,
+      recentErrors: summary.recentErrors,
+      modeCounts: summary.modeCounts,
+      audit,
     };
   });
 }

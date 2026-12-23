@@ -120,9 +120,15 @@ MCP 工具：
   - `plan_translation`：`bookId`、可选 `parts`、可选 `prompt`；服务端生成待译计划：待译章节、每章字数 / 块数 / 图片数、共享术语表 `glossary`、并行分段建议（默认按约 6 万字分段）与 `dispatch`（提示调用方自动为每个分段并行派遣子 Agent，并遵循 / 更新术语表），远程 MCP 可直接调用
   - `verify_translation`：`bookId`，可选 `strict`（默认 `false`）、`offset` / `limit`（分页每章统计）；服务端端到端验收：硬性检查 `status=done`、`pendingChapters`、`tocTranslationRequired`、书名 / 作者中文翻译、`pendingImages`、中文目录标题、PDF 块数（对照 `layout.json`）、图片占位缺失、`translated.pdf` 是否存在且非空、`README.md` / `toc.md`；内容质量检查（默认仅 `warnings`，`strict: true` 时令 `ok: false`）：每章字符覆盖率、中文字符占比 / 未翻译检测、Markdown 标题 / 段落结构、缺失数字（统一全角 / 千分位 / 百分比 / 小数尾零，忽略单数字普通整数）、术语表译名缺失、图片占位顺序。返回原有字段以及 `quality`、`contentChecks`（含 `chapters` 与 `pagination`）、`suspiciousChapters`、`missingNumbers`、`glossaryInconsistencies`，远程 MCP 可直接调用
   - `get_pdf_chapter_blocks`：`bookId`、可选 `include_block_ids`；返回 PDF 每章对应的版式块数量（及可选 blockId 列表），供远程批量保存前校验段落数
-  - `list_book_images`：`bookId`，列出插图文件名、URL、是否已翻译 / 跳过、`pendingImages` 与提示词；支持 `offset` / `limit` 分页（返回 `total`、`offset`、`limit`、`hasMore`、`nextOffset`）
-  - `get_book_image`：`bookId`、`name`，直接返回图片内容（MCP image content）和提示词，要求多模态模型查看图片、翻译外文文字并重建图片（不使用 OCR）
-  - `save_book_image`：`bookId`、`name`，提交重建后的 `image_base64`（PNG/JPEG/WebP/GIF）或完整 `svg`（服务端用 Noto Sans SC 渲染）；`mark_skipped: true` 标记无需翻译的图片；原图备份到 `images/original/`
+  - `list_book_images`：`bookId`，列出插图文件名、URL、是否已翻译 / 跳过、工作流状态（`status`、`mode`、`attempts`、`claimedBy`、`leaseExpiry`、`lastError`、`note`、`updatedAt`、`width`、`height`、`originalBackup`、`originalUrl`、`thumbUrl`）、`pendingImages`、`workflow` 摘要（计数、活跃 / 过期租约、最近错误、模式统计）与提示词；支持 `offset` / `limit` 分页（返回 `total`、`offset`、`limit`、`hasMore`、`nextOffset`）
+  - `get_book_image`：`bookId`、`name`，可选 `original: true` 查看 `images/original/<name>` 原图备份；直接返回图片内容（MCP image content）和提示词，要求多模态模型查看图片、翻译外文文字并重建图片（不使用 OCR）
+  - `save_book_image`：`bookId`、`name`，提交重建后的 `image_base64`（PNG/JPEG/WebP/GIF）或完整 `svg`（服务端用 Noto Sans SC 渲染）；图注模式传 `caption: "中文图注"` 或 `mode: "caption"` + `caption_zh`（保留原图在上、下方用 Noto Sans SC 渲染干净中文图注栏，支持 PNG/JPEG/WebP，输出沿用目标扩展名格式并遵守最大尺寸）；`mark_skipped: true` / `mode: "skip"` 标记无需翻译的图片；原图备份到 `images/original/`，成功后写入 `translatedImages` 并更新工作流状态
+  - `claim_book_images`：`bookId`、可选 `count`（默认 5，最大 50）、`worker`（Agent 标识）、`lease_seconds`（默认 1800，最大 86400）、`include_prompt`；为待处理图片创建带租约的领取记录（过期租约自动回收重用），返回 `claimedNames`、每张图片的 `prompt` / URL / 历史失败信息、租约到期时间、剩余待处理摘要与 `nextSteps`。**领取不会标记完成，也不会改变 `book.json` 的 `translatedImages`、`skippedImages`、`pendingImages`**
+  - `release_book_images`：`bookId`、`names` 或 `all: true`、可选 `worker`；释放未完成的领取租约（仅清理 claim，不改完成状态），返回 `releasedNames` 与未释放原因
+  - `save_book_images`：`bookId`、`items`（数组：`name` + `image_base64` / `svg` / `caption` / `caption_zh` / `mode` / `mark_skipped`，可带 `worker`）、可选 `worker`；在 `withBookLock` 下逐项复用 `save_book_image` 的校验 / 渲染 / 原图备份 / 保存逻辑，单项失败不影响其他项且失败项不会被标记完成；返回 `savedCount`、`failedCount`、`partial`、逐项 `results`（`ok` / `error`）、`pendingImages` 摘要与工作流计数
+  - `restore_book_images`：`bookId`、`names` 或 `all: true`、可选 `mark_skipped` / `as_skipped`（恢复为 `skipped` 而非 `pending`）、可选 `worker`；从 `images/original/<name>` 回滚到 `images/<name>`，清理领取记录并从 `translatedImages` / `skippedImages` 移回待处理（或标记跳过），更新历史；原图备份缺失时明确返回逐项错误
+  - `get_image_workflow`：`bookId`；读取持久化工作流 `translations/<bookId>/image-workflow.json`（`version`、`updatedAt`、`images`），返回 `counts`（`total` / `pending` / `rebuilt` / `skipped` / `claimed` / `failed`）、活跃 / 过期领取、受限长度的 `pendingNames`、最近错误与历史、模式统计
+  - `audit_book_images`：`bookId`；审计并校正工作流：待处理图片、`translatedImages` 对应文件缺失、不可读 / 损坏 / 零字节图片、已重建图片原图备份缺失或存在、`translatedImages` / `skippedImages` 重叠、无效尺寸 / 大小、过期或悬挂领取（stale claims）、文件检查明细（尺寸 / 大小 / 有效性）与受限长度的问题列表
   - `save_translation_chapter`：`bookId`、`chapter`（序号或章节 id）、`title`（简体中文章节标题，必填）、`content`（中文 Markdown）；保存译文并推进进度 / 触发下一批；原文中的图片占位若缺失会自动补回译文末尾；PDF 书籍会同步映射到版式文本块并重建 `translated.pdf`
   - `save_translation_chapter_chunk`：`bookId`、`chapter`、`title`（首块必填）、`chunk_index`（从 0 开始）、`total_chunks`、`content`、可选 `reset`；超长章节分块保存，分块暂存于 `translations/<bookId>/partials/<chapterId>.json`（在 `withBookLock` 下串行写入，未到齐不计入已译 / 不通过 `verify_translation`）；按 `chunk_index` 顺序校验，重发同一块覆盖（幂等重试），`reset: true` + `chunk_index: 0` 可重来；最后一块到齐后拼接并复用 `save_translation_chapter` 的完全相同逻辑落盘（占位校验、标题、进度 / 状态、PDF 同步、Webhook、清理临时分块），返回 `receivedChunks`、`receivedChunkIndexes`、`totalChunks`、`nextChunkIndex`、`completed`
   - `save_pdf_page_translation`：`bookId`、`blocks`（或别名 `translations`，数组 `[{ blockId, text }]` 或映射 `{ blockId: text }`）、可选 `page`（校验 blockId 属于该页）、可选 `rebuild`（默认 `true`）；按块保存 PDF 译文并重建 `translated.pdf`，返回 `updated`、`translatedPdfFile`、`pdfBuildError`、`warnings`
@@ -139,9 +145,25 @@ MCP 工具：
 2. `get_translation_job` 获取 `prompt`、章节列表、术语表 `glossary` 与进度；`plan_translation`（可选 `parts`、`prompt`）获取待译章节、分段建议、每章块数与图片数，以及 `dispatch` 并行子 Agent 派遣说明（章节较多时自动为每个分段并行派遣一个子 Agent，各自只翻译分配的章节）。列表较大时用 `offset` / `limit`（以及 `image_offset` / `page_offset` 等）翻页，跟随 `hasMore` / `nextOffset`。
 3. 翻译前调用 `get_glossary` 读取本书共享术语表，严格遵循已有译名；翻译中发现重要人名、地名、术语时用 `update_glossary` 增量添加（`replace: true` 可整体替换，`remove` 或 `entries: [{ source, remove: true }]` 删除），让并行子 Agent 与后续章节保持一致。
 4. `read_virtual_file` 读取 `/library/<bookId>/source/NNNN.md`（长文件用 `offset` + `max_chars` 分块，直到 `nextOffset` 为 `null`），模型翻译后调用 `save_translation_chapter` 写回中文标题与译文；单章过长时改用 `save_translation_chapter_chunk`（`chunk_index` / `total_chunks` / 首块 `title`，可 `reset: true` 重来，分块未到齐不会计入已译），最后一块到齐后与 `save_translation_chapter` 同样落盘；PDF 可用 `get_pdf_chapter_blocks` 校验块数，或用 `save_pdf_page_translation` 按块保存。
-5. `update_translation_titles` 写入 `titleZh`、`authorZh` 与全部中文目录标题；`list_book_images` / `get_book_image` / `save_book_image` 处理插图（多模态模型直接看图重建，不使用 OCR）。
+5. `update_translation_titles` 写入 `titleZh`、`authorZh` 与全部中文目录标题；插图按下方“插图工作流”处理（多模态模型直接看图重建，不使用 OCR）。
 6. 延迟重建模式下调用 `rebuild_translated_pdf` 统一生成 `translated.pdf`。
 7. `verify_translation` 验收：硬性检查 `status=done`、`pendingChapters`、`tocTranslationRequired`、`pendingImages`、中文标题、PDF 块数、图片占位、`translated.pdf` 与 `README.md`/`toc.md`，并检查每章覆盖率 / 中文字符占比、结构、数字、术语表译名与图片顺序（内容问题在 `warnings` 与 `quality` / `contentChecks` 中给出，不改变 `ok`；需要全部通过时传 `strict: true`）。`ok: true` 即完成；用 `get_glossary` / `update_glossary` 或前端「术语表」补齐术语后重试。
+
+### 插图工作流（批处理、断点续跑、可审计、可回滚）
+
+每本书的插图工作流状态持久化在 `translations/<bookId>/image-workflow.json`（带 `version`，在 `withBookLock` 下原子写入，删除书籍时随目录清理，且不进入备份 / 导出）；`book.json` 中的 `translatedImages` / `skippedImages` 仍是完成状态的唯一事实来源：
+
+1. `claim_book_images`（`count` 默认 5、最大 50；`worker` 标识并行 Agent；`lease_seconds` 默认 1800、最大 86400；可选 `include_prompt: true`）领取待处理图片。领取只写租约，不标记完成；租约过期的图片会被下一个 worker 自动重新领取。用 `release_book_images`（`names` 或 `all: true`，可按 `worker` 过滤）释放未完成领取。
+2. 逐张用 `get_book_image` 查看（`original: true` 可看 `images/original/` 备份；也可通过 `GET /api/books/<id>/images/<name>` 查看，支持 `?variant=original`）。模型翻译外文文字后，用图像工具重建（`image_base64`）或生成完整 SVG；截图 / 对话框 / 界面等难重建图片使用图注模式：
+   - `save_book_image` / `save_book_images` 单项传 `caption: "中文图注"`，或 `mode: "caption"` + `caption_zh: "中文图注"`；
+   - 服务端保留原图在上方，在下方绘制干净的中文图注栏（Noto Sans SC，按宽度自动换行、字号与留白自适应，输出格式沿用 PNG/JPEG/WebP，遵守 8192px 最大尺寸），并备份原图、更新 `translatedImages` 与工作流 `mode: "caption"`。
+3. `save_book_images`（`bookId`、`items`、可选 `worker`）批量提交重建 / 图注 / 跳过结果：在 `withBookLock` 下串行复用单张保存、校验与备份逻辑；每项返回 `ok` / `error`，部分失败不会把失败项标记完成（仍留在 `pendingImages` 可重试），返回 `savedCount`、`pendingImages` 摘要。
+4. `restore_book_images`（`names` 或 `all: true`，可选 `mark_skipped` / `as_skipped`）从 `images/original/` 回滚误改图片、清理领取并恢复为待处理（或标记跳过）；原图备份缺失时返回明确错误。
+5. `get_image_workflow` 查看总览（总数 / 待处理 / 已重建 / 已跳过 / 已领取 / 失败、活跃与过期租约、最近错误与历史、模式统计）；`audit_book_images` 审计文件缺失、不可读 / 零字节、原图备份缺失、`translatedImages` / `skippedImages` 重叠、无效尺寸 / 大小与过期领取。
+6. 图片路由 `GET /api/books/<id>/images/<name>`：
+   - `?variant=original`：返回 `images/original/<name>` 原图备份（缺失 404）；
+   - `?thumb=1&w=360`：返回缓存 WebP 缩略图（`w` 限定 64..960，默认 360，缓存在 `images/.thumb-cache/`，支持与 `variant=original` 组合；非法参数 400，缺失 404，损坏 400）；阅读器插图使用 `loading="lazy"`、`decoding="async"` 与缩略图 URL，加载失败自动回退原图。
+7. 未完成（`pendingImages` 非空）继续领取处理，完成后用 `verify_translation` 验收。
 
 MCP 客户端配置示例（Streamable HTTP）：
 
@@ -182,7 +204,7 @@ pnpm test
 HOST=127.0.0.1 PORT=4321 node --env-file=.env dist/server/entry.mjs
 ```
 
-`pnpm test` 使用 Node 内置测试运行器（`node --test`），通过 `tests/register.mjs` 解析 `@/*` 别名并把 `LIBREGET_TRANSLATION_DIR` / `LIBREGET_UPLOAD_DIR` 指向临时目录，不会读写真实的 `translations/` 与 `uploads/`；覆盖 ZIP 写入与解包校验、导出 Markdown / JSON / ZIP、整站备份（含 `includeUploads` 与临时文件 / 符号链接 / `.mcp-uploads` 会话过滤）、上传扩展名嗅探与文件名清理、MCP 分块上传会话（乱序 / 幂等重试 / 校验 / 大小上限 / 清理与过期回收）、阅读进度校验、VFS 路径安全、章节保存与标题更新，以及 PDF 版式块解析 / 映射。测试依赖系统 `unzip` 校验归档完整性。
+`pnpm test` 使用 Node 内置测试运行器（`node --test`），通过 `tests/register.mjs` 解析 `@/*` 别名并把 `LIBREGET_TRANSLATION_DIR` / `LIBREGET_UPLOAD_DIR` 指向临时目录，不会读写真实的 `translations/` 与 `uploads/`；覆盖 ZIP 写入与解包校验、导出 Markdown / JSON / ZIP、整站备份（含 `includeUploads` 与临时文件 / 符号链接 / `.mcp-uploads` 会话过滤）、上传扩展名嗅探与文件名清理、MCP 分块上传会话（乱序 / 幂等重试 / 校验 / 大小上限 / 清理与过期回收）、增强验收检查与术语表、阅读进度校验、VFS 路径安全、章节保存与标题更新、PDF 版式块解析 / 映射，以及插图工作流（领取 / 租约过期续跑、批量保存与部分失败、图注渲染、回滚、审计、持久化与清理、原图 / 缩略图路由与参数校验）。测试使用系统 `unzip` 辅助校验归档完整性。
 
 `pnpm dev` / `pnpm build` 会先执行 `scripts/prepare-pdfjs.mjs`，把 `pdfjs-dist` 的 worker、cmaps 与 standard_fonts 复制到 `public/pdfjs/`（已 gitignore），供浏览器端 PDF 阅读器离线加载。中文字体默认读取 `assets/fonts/NotoSansSC-Regular.otf` 与 `NotoSansSC-Bold.otf`，也可用 `LIBREGET_FONT_DIR` 指定字体目录。
 

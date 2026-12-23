@@ -399,8 +399,9 @@ function renderInlineMarkdown(
   return nodes;
 }
 
-function ReaderImage({ src, alt }: { src: string; alt: string }) {
+function ReaderImage({ src, thumbSrc, alt }: { src: string; thumbSrc?: string; alt: string }) {
   const [failed, setFailed] = useState(false);
+  const [useFull, setUseFull] = useState(false);
   if (failed) {
     return (
       <div className="my-4 flex w-full flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border/70 bg-card/40 px-6 py-8 text-center">
@@ -412,10 +413,14 @@ function ReaderImage({ src, alt }: { src: string; alt: string }) {
   return (
     <figure className="my-4 flex flex-col items-center gap-2">
       <img
-        src={src}
+        src={!useFull && thumbSrc ? thumbSrc : src}
         alt={alt || "插图"}
         loading="lazy"
-        onError={() => setFailed(true)}
+        decoding="async"
+        onError={() => {
+          if (!useFull && thumbSrc) setUseFull(true);
+          else setFailed(true);
+        }}
         className="max-h-[70vh] w-auto max-w-full rounded-xl border border-border/70 bg-card/40 object-contain shadow-sm"
       />
       {alt ? <figcaption className="text-xs text-muted-foreground">{alt}</figcaption> : null}
@@ -451,7 +456,11 @@ function MarkdownView({
         : bookId
           ? `/api/books/${bookId}/images/${encodeURIComponent(fileName)}`
           : target;
-      blocks.push(<ReaderImage key={key} src={src} alt={alt} />);
+      const thumbSrc =
+        !isDirect && bookId
+          ? `/api/books/${bookId}/images/${encodeURIComponent(fileName)}?thumb=1&w=960`
+          : undefined;
+      blocks.push(<ReaderImage key={key} src={src} thumbSrc={thumbSrc} alt={alt} />);
     } else if (line.startsWith("### ")) {
       blocks.push(
         <h3 key={key} className="pt-2 text-base font-semibold tracking-tight text-foreground">

@@ -23,9 +23,12 @@ import {
   uploadSessionChunk,
 } from "@/lib/upload-sessions";
 import {
+  auditBookImages,
+  claimBookImages,
   deleteBook,
   getBookGlossary,
   getBookImage,
+  getImageWorkflow,
   getPdfChapterBlocks,
   getTranslationJob,
   listBookImages,
@@ -33,7 +36,10 @@ import {
   planBookTranslation,
   readVfsFile,
   rebuildBookTranslatedPdf,
+  releaseBookImages,
+  restoreBookImages,
   saveBookImage,
+  saveBookImages,
   savePdfPageTranslation,
   saveTranslationChapter,
   saveTranslationChapterChunk,
@@ -472,7 +478,7 @@ const TOOLS = [
   {
     name: "list_book_images",
     description:
-      "List a book's extracted illustrations with translated/skipped status, pendingImages, and the image translation prompt. Paginated with offset/limit (response includes total, offset, limit, hasMore, nextOffset); pendingImages lists all pending names.",
+      "List a book's extracted illustrations with translated/skipped status, workflow status/attempts/claimedBy/leaseExpiry, pendingImages, image workflow summary and the image translation prompt (including claim/save batch/caption/restore guidance). Paginated with offset/limit (response includes total, offset, limit, hasMore, nextOffset); pendingImages lists all pending names.",
     inputSchema: {
       type: "object",
       properties: {
@@ -495,7 +501,7 @@ const TOOLS = [
   {
     name: "get_book_image",
     description:
-      "Return a book illustration directly as MCP image content together with a prompt. Feed the image to a multimodal model (do NOT use OCR tools): read all foreign text, translate it to Simplified Chinese, rebuild the image preserving layout/style, then submit the result with save_book_image (image_base64 or svg).",
+      "Return a book illustration directly as MCP image content together with a prompt. Feed the image to a multimodal model (do NOT use OCR tools): read all foreign text, translate it to Simplified Chinese, rebuild the image preserving layout/style, then submit the result with save_book_image / save_book_images (image_base64, svg, or caption mode for screenshots). Pass original: true to inspect the untouched backup at images/original/<name> (or use the image URL with ?variant=original).",
     inputSchema: {
       type: "object",
       properties: {
@@ -507,6 +513,10 @@ const TOOLS = [
           type: "string",
           description: "Image file name, e.g. img-0001.jpg (see list_book_images).",
         },
+        original: {
+          type: "boolean",
+          description: "Return the original backup from images/original/<name> instead of the current image (default false).",
+        },
       },
       required: ["bookId", "name"],
     },
@@ -514,7 +524,7 @@ const TOOLS = [
   {
     name: "save_book_image",
     description:
-      "Save a rebuilt Chinese illustration for a book. Provide the rebuilt image as image_base64 (PNG/JPEG/WebP/GIF, e.g. from an image editing/generation tool) or as a complete SVG string (rendered server-side with Noto Sans SC). The original image is backed up to images/original/ and the reader uses the rebuilt image. For images with no foreign text or already in Chinese, pass mark_skipped: true instead.",
+      "Save a rebuilt Chinese illustration for a book. Provide the rebuilt image as image_base64 (PNG/JPEG/WebP/GIF, e.g. from an image editing/generation tool) or as a complete SVG string (rendered server-side with Noto Sans SC). For screenshots/dialogs, use caption mode (mode: \"caption\" with caption_zh or caption): the original image is kept on top and a clean Chinese caption bar is rendered beneath (PNG/JPEG/WebP). The original image is backed up to images/original/ and the reader uses the rebuilt image. For images with no foreign text or already in Chinese, pass mark_skipped: true (or mode: \"skip\").",
     inputSchema: {
       type: "object",
       properties: {
@@ -539,8 +549,216 @@ const TOOLS = [
           type: "boolean",
           description: "Mark the image as having no foreign text / already Chinese without replacing it.",
         },
+        caption: {
+          type: "string",
+          description: "Chinese caption for caption mode (shorthand for mode: \"caption\" + caption_zh). Keeps the original image and renders a caption bar beneath.",
+        },
+        caption_zh: {
+          type: "string",
+          description: "Chinese caption text used with mode: \"caption\".",
+        },
+        mode: {
+          type: "string",
+          enum: ["rebuild", "caption", "skip"],
+          description: "Processing mode: rebuild (default), caption (original image + Chinese caption bar) or skip.",
+        },
+        worker: {
+          type: "string",
+          description: "Optional worker/agent label recorded in workflow history and claims.",
+        },
       },
       required: ["bookId", "name"],
+    },
+  },
+  {
+    name: "claim_book_images",
+    description:
+      "Lease up to 'count' pending book images (default 5, max 50) for a worker/agent without marking them done. Expired leases are reclaimed automatically. Returns claimed names, per-image prompt/URLs, lease expiry, remaining pending summary and next steps. book.json pendingImages is unchanged until images are actually saved. Use release_book_images for unfinished items and save_book_images to submit results.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
+        },
+        count: {
+          type: "integer",
+          description: "Number of pending images to claim (default 5, max 50).",
+        },
+        worker: {
+          type: "string",
+          description: "Worker/agent label recorded on the lease (default \"worker\").",
+        },
+        lease_seconds: {
+          type: "integer",
+          description: "Lease duration in seconds (default 1800, max 86400).",
+        },
+        include_prompt: {
+          type: "boolean",
+          description: "Include the full image translation prompt and workflow instructions in the response.",
+        },
+        includePrompt: {
+          type: "boolean",
+          description: "Alias for include_prompt.",
+        },
+      },
+      required: ["bookId"],
+    },
+  },
+  {
+    name: "release_book_images",
+    description:
+      "Release active image claims so pending images can be claimed by another worker. Provide names or all: true (optionally filter by worker/agent label). Claimed images are not marked done or skipped.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
+        },
+        names: {
+          type: "array",
+          items: { type: "string" },
+          description: "Image file names to release.",
+        },
+        all: {
+          type: "boolean",
+          description: "Release all active claims (optionally only those held by worker).",
+        },
+        worker: {
+          type: "string",
+          description: "Only release claims held by this worker label.",
+        },
+      },
+      required: ["bookId"],
+    },
+  },
+  {
+    name: "save_book_images",
+    description:
+      "Batch save rebuilt/captioned/skipped illustrations for a book in one call. Each item supports name + image_base64, svg, mark_skipped/mode: \"skip\", or caption mode (caption or caption_zh, mode: \"caption\"). Saves run serially under the book lock with the same validation, backup to images/original/ and book.json update as save_book_image. Returns per-item ok/error, saved count and pendingImages summary; failed items never get marked translated/skipped so they stay pending for retry.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
+        },
+        worker: {
+          type: "string",
+          description: "Optional worker/agent label recorded in workflow history.",
+        },
+        items: {
+          type: "array",
+          description: "Batch items to save.",
+          items: {
+            type: "object",
+            properties: {
+              name: {
+                type: "string",
+                description: "Image file name, e.g. img-0001.jpg.",
+              },
+              image_base64: {
+                type: "string",
+                description: "Rebuilt image bytes as base64 (data URL prefix allowed).",
+              },
+              svg: {
+                type: "string",
+                description: "Complete SVG recreation with Chinese text (Noto Sans SC, no external resources).",
+              },
+              mark_skipped: {
+                type: "boolean",
+                description: "Mark this image skipped without replacing it.",
+              },
+              caption: {
+                type: "string",
+                description: "Chinese caption text for caption mode.",
+              },
+              caption_zh: {
+                type: "string",
+                description: "Chinese caption text for caption mode (snake_case alias).",
+              },
+              mode: {
+                type: "string",
+                enum: ["rebuild", "caption", "skip"],
+                description: "Processing mode for this item.",
+              },
+              worker: {
+                type: "string",
+                description: "Optional per-item worker label.",
+              },
+            },
+            required: ["name"],
+          },
+        },
+      },
+      required: ["bookId", "items"],
+    },
+  },
+  {
+    name: "restore_book_images",
+    description:
+      "Roll back rebuilt images to their original backups in images/original/<name>, clear claims and update book.json (back to pending, or skipped when mark_skipped/as_skipped is true). Provide names or all: true. Fails clearly with per-item errors when an original backup is missing; history and workflow state are updated.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
+        },
+        names: {
+          type: "array",
+          items: { type: "string" },
+          description: "Image file names to restore from images/original/.",
+        },
+        all: {
+          type: "boolean",
+          description: "Restore every image that has an original backup (or was previously translated).",
+        },
+        mark_skipped: {
+          type: "boolean",
+          description: "After restoring, mark the images as skipped instead of pending.",
+        },
+        as_skipped: {
+          type: "boolean",
+          description: "Alias for mark_skipped.",
+        },
+        worker: {
+          type: "string",
+          description: "Optional worker/agent label recorded in workflow history.",
+        },
+      },
+      required: ["bookId"],
+    },
+  },
+  {
+    name: "get_image_workflow",
+    description:
+      "Return the persistent per-book image workflow summary (translations/<bookId>/image-workflow.json): counts (total/pending/rebuilt/skipped/claimed/failed), active and expired claims, bounded pending names, recent errors/history, mode counts and workflow version/timestamp. book.json remains the source of truth for translated/skipped images.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
+        },
+      },
+      required: ["bookId"],
+    },
+  },
+  {
+    name: "audit_book_images",
+    description:
+      "Audit a book's images and reconcile workflow state: reports pending/translated files missing, unreadable or zero-byte images, missing/present original backups for rebuilt images, translated/skipped overlap, invalid dimensions/size, stale or expired claims, and bounded pending names with recent errors.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
+        },
+      },
+      required: ["bookId"],
     },
   },
   {
@@ -866,6 +1084,8 @@ function bookImageContent(image: {
   translated: boolean;
   skipped: boolean;
   prompt: string;
+  variant?: "translated" | "original";
+  original?: boolean;
 }) {
   return {
     content: [
@@ -882,6 +1102,8 @@ function bookImageContent(image: {
             translated: image.translated,
             skipped: image.skipped,
             prompt: image.prompt,
+            ...(image.variant ? { variant: image.variant } : {}),
+            ...(image.original !== undefined ? { original: image.original } : {}),
           },
           null,
           2,
@@ -1418,6 +1640,7 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
             returned: page.returned,
             hasMore: page.hasMore,
             nextOffset: page.nextOffset,
+            workflow: result.workflow,
             imagePrompt: result.imagePrompt,
           },
           null,
@@ -1431,7 +1654,7 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
       const name = String(args.name ?? "").trim();
       if (!bookId) return textContent("Error: 'bookId' is required", true);
       if (!name) return textContent("Error: 'name' is required", true);
-      const image = await getBookImage(bookId, name);
+      const image = await getBookImage(bookId, name, { original: args.original === true });
       return bookImageContent(image);
     }
 
@@ -1445,7 +1668,11 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
         name,
         imageBase64: typeof args.image_base64 === "string" ? args.image_base64 : undefined,
         svg: typeof args.svg === "string" ? args.svg : undefined,
-        markSkipped: args.mark_skipped === true,
+        markSkipped: args.mark_skipped === true || args.mode === "skip",
+        caption: typeof args.caption === "string" ? args.caption : undefined,
+        captionZh: typeof args.caption_zh === "string" ? args.caption_zh : undefined,
+        mode: typeof args.mode === "string" ? args.mode : undefined,
+        worker: typeof args.worker === "string" ? args.worker : undefined,
       });
       return textContent(
         JSON.stringify(
@@ -1453,6 +1680,7 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
             ok: true,
             bookId: result.book.id,
             image: result.image,
+            mode: result.mode,
             imagesTranslated: (result.book.translatedImages ?? []).length,
             imagesSkipped: (result.book.skippedImages ?? []).length,
             pendingImages: result.pendingImages,
@@ -1461,6 +1689,111 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
           2,
         ),
       );
+    }
+
+    case "claim_book_images": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const result = await claimBookImages({
+        bookId,
+        count: typeof args.count === "number" ? args.count : undefined,
+        worker: typeof args.worker === "string" ? args.worker : undefined,
+        leaseSeconds:
+          typeof args.lease_seconds === "number"
+            ? args.lease_seconds
+            : typeof args.leaseSeconds === "number"
+              ? args.leaseSeconds
+              : undefined,
+        includePrompt: args.include_prompt === true || args.includePrompt === true,
+      });
+      return textContent(JSON.stringify(result, null, 2));
+    }
+
+    case "release_book_images": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const names = Array.isArray(args.names)
+        ? args.names.map((name) => String(name ?? ""))
+        : typeof args.names === "string"
+          ? [args.names]
+          : undefined;
+      const result = await releaseBookImages({
+        bookId,
+        names,
+        all: args.all === true,
+        worker: typeof args.worker === "string" ? args.worker : undefined,
+      });
+      return textContent(JSON.stringify(result, null, 2));
+    }
+
+    case "save_book_images": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      if (!Array.isArray(args.items) || args.items.length === 0) {
+        return textContent("Error: 'items' must be a non-empty array", true);
+      }
+      const items = args.items.map((raw: unknown) => {
+        const item = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        return {
+          name: typeof item.name === "string" ? item.name : "",
+          imageBase64:
+            typeof item.image_base64 === "string"
+              ? item.image_base64
+              : typeof item.imageBase64 === "string"
+                ? item.imageBase64
+                : undefined,
+          svg: typeof item.svg === "string" ? item.svg : undefined,
+          markSkipped: item.mark_skipped === true || item.markSkipped === true || item.mode === "skip",
+          caption: typeof item.caption === "string" ? item.caption : undefined,
+          captionZh:
+            typeof item.caption_zh === "string"
+              ? item.caption_zh
+              : typeof item.captionZh === "string"
+                ? item.captionZh
+                : undefined,
+          mode: typeof item.mode === "string" ? item.mode : undefined,
+          worker: typeof item.worker === "string" ? item.worker : undefined,
+        };
+      });
+      const result = await saveBookImages({
+        bookId,
+        items,
+        worker: typeof args.worker === "string" ? args.worker : undefined,
+      });
+      return textContent(JSON.stringify(result, null, 2));
+    }
+
+    case "restore_book_images": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const names = Array.isArray(args.names)
+        ? args.names.map((name) => String(name ?? ""))
+        : typeof args.names === "string"
+          ? [args.names]
+          : undefined;
+      const result = await restoreBookImages({
+        bookId,
+        names,
+        all: args.all === true,
+        asSkipped:
+          args.as_skipped === true || args.mark_skipped === true || args.asSkipped === true,
+        worker: typeof args.worker === "string" ? args.worker : undefined,
+      });
+      return textContent(JSON.stringify(result, null, 2), result.ok === false);
+    }
+
+    case "get_image_workflow": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const result = await getImageWorkflow(bookId);
+      return textContent(JSON.stringify(result, null, 2));
+    }
+
+    case "audit_book_images": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const result = await auditBookImages(bookId);
+      return textContent(JSON.stringify(result, null, 2));
     }
 
     case "save_translation_chapter": {
@@ -1661,7 +1994,7 @@ async function handleRpc(message: any, request: Request): Promise<unknown | null
       capabilities: { tools: { listChanged: false } },
       serverInfo: SERVER_INFO,
       instructions:
-        "Shuyi (书译) MCP server. Use upload_file to store a small file in one request (UTF-8 text via content or binary via content_base64), list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. For large files (e.g. large EPUB/PDF/MOBI up to the upload limit), do NOT send the whole file as one base64 JSON payload; use the chunked/resumable workflow begin_upload -> upload_file_chunk -> finish_upload instead (or abort_upload to discard an incomplete session). Each chunk carries at most 16 MB raw bytes (4 MB recommended; base64 is encoded per chunk via content_base64, or text via content), chunks may arrive out of order, resending the same chunk_index overwrites it idempotently, total_chunks/chunk_index are validated, all chunks are required before finish_upload assembles the file, and the total obeys the upload limit (1 GB by default). Incomplete sessions live under UPLOADS_DIR/.mcp-uploads/<uploadId>/ and never appear in list_uploads; they are cleaned up on finish/abort/failure or after 24h of inactivity. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters; upload_file and finish_upload wait for preprocessing by default and return translation metadata, while finish_upload accepts wait_for_processing: false (or async: true) to return immediately with translation.processing: true and translation.bookPath (then poll GET /api/books/<bookId> for book.preprocess stage/label/progress and book.status/message, or call get_translation_job, which waits for preprocessing and surfaces preprocessing errors). Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations, glossary.json holds the shared terminology). Large list responses (list_uploads, list_virtual_files, get_translation_job, list_book_images) are paginated: pass offset/limit and follow nextOffset while hasMore is true. Long files should be read in chunks with read_virtual_file's offset + max_chars; responses include totalChars, truncated, hasMore and nextOffset. For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': call get_glossary before translating and follow its source→target terminology consistently, record important new names/terms with update_glossary so parallel sub-agents share them, read source chapters with read_virtual_file (reading subsequent chunks via offset until nextOffset is null), translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For very long chapters whose full payload is too large, use save_translation_chapter_chunk with chunk_index/total_chunks instead; partial chunks do not count as translated until all chunks arrive and the final chunk finalizes exactly like save_translation_chapter. For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. For PDF books, the wrapper persists PDF layout blocks (layout.json) and rebuilds a layout-preserving translated.pdf after chapter saves; keep the same paragraph/heading count and order as the source chapter, or call save_pdf_page_translation with { bookId, page?, blocks: [{ blockId, text }] } (block ids such as p1-b0 from get_translation_job.pdf.pages) to place translations precisely. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one sub-agent per suggested part, each translating only its assigned chapters via read_virtual_file + save_translation_chapter), then merge titles/images and verify. Use plan_translation for a server-side pending-chapter plan with block/image counts, glossary guidance and dispatch instructions, get_pdf_chapter_blocks for per-chapter PDF block counts, and verify_translation for server-side end-to-end verification (status, pending chapters/images, titles, PDF blocks, image placeholders, translated.pdf, README.md/toc.md). Use export_book to get Markdown/JSON/ZIP download URLs for a book, and create_backup to get a full workspace backup ZIP download URL. API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64); MCP chunked upload: begin_upload -> upload_file_chunk -> finish_upload (abort with abort_upload).",
+        "Shuyi (书译) MCP server. Use upload_file to store a small file in one request (UTF-8 text via content or binary via content_base64), list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. For large files (e.g. large EPUB/PDF/MOBI up to the upload limit), do NOT send the whole file as one base64 JSON payload; use the chunked/resumable workflow begin_upload -> upload_file_chunk -> finish_upload instead (or abort_upload to discard an incomplete session). Each chunk carries at most 16 MB raw bytes (4 MB recommended; base64 is encoded per chunk via content_base64, or text via content), chunks may arrive out of order, resending the same chunk_index overwrites it idempotently, total_chunks/chunk_index are validated, all chunks are required before finish_upload assembles the file, and the total obeys the upload limit (1 GB by default). Incomplete sessions live under UPLOADS_DIR/.mcp-uploads/<uploadId>/ and never appear in list_uploads; they are cleaned up on finish/abort/failure or after 24h of inactivity. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters; upload_file and finish_upload wait for preprocessing by default and return translation metadata, while finish_upload accepts wait_for_processing: false (or async: true) to return immediately with translation.processing: true and translation.bookPath (then poll GET /api/books/<bookId> for book.preprocess stage/label/progress and book.status/message, or call get_translation_job, which waits for preprocessing and surfaces preprocessing errors). Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations, glossary.json holds the shared terminology). Large list responses (list_uploads, list_virtual_files, get_translation_job, list_book_images) are paginated: pass offset/limit and follow nextOffset while hasMore is true. Long files should be read in chunks with read_virtual_file's offset + max_chars; responses include totalChars, truncated, hasMore and nextOffset. For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': call get_glossary before translating and follow its source→target terminology consistently, record important new names/terms with update_glossary so parallel sub-agents share them, read source chapters with read_virtual_file (reading subsequent chunks via offset until nextOffset is null), translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For very long chapters whose full payload is too large, use save_translation_chapter_chunk with chunk_index/total_chunks instead; partial chunks do not count as translated until all chunks arrive and the final chunk finalizes exactly like save_translation_chapter. For illustrations, use the resumable, auditable image workflow: call claim_book_images (count, worker, lease_seconds, include_prompt) to lease pending images without marking them done; expired leases are automatically reclaimable, and release_book_images returns unfinished names. Call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive an image directly as MCP image content with a prompt (pass original: true to inspect the untouched backup; do NOT use OCR tools). For images with foreign text, translate it to Simplified Chinese and rebuild preserving layout/style with an image editing/generation tool or a complete SVG (Noto Sans SC, no external resources); for screenshots/dialogs, use caption mode (mode: 'caption' with caption_zh or caption) so the original stays on top with a clean Chinese caption bar beneath. Submit one image with save_book_image or multiple results in one locked batch with save_book_images (items with name + image_base64 / svg / caption / mark_skipped; per-item ok/error; partial failures never mark failed images done; responses include pendingImages summary). Mark images without foreign text or already in Chinese with mark_skipped: true or mode: 'skip'. Inspect progress, leases and recent errors with get_image_workflow and audit_book_images (missing/unreadable/zero-byte files, missing backups, overlaps, invalid dimensions, stale claims), and roll back accidental changes with restore_book_images (from images/original/, optional mark_skipped). Image URLs support ?variant=original for the backup and ?thumb=1&w=360 (64..960) for cached thumbnails. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. For PDF books, the wrapper persists PDF layout blocks (layout.json) and rebuilds a layout-preserving translated.pdf after chapter saves; keep the same paragraph/heading count and order as the source chapter, or call save_pdf_page_translation with { bookId, page?, blocks: [{ blockId, text }] } (block ids such as p1-b0 from get_translation_job.pdf.pages) to place translations precisely. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one sub-agent per suggested part, each translating only its assigned chapters via read_virtual_file + save_translation_chapter), then merge titles/images and verify. Use plan_translation for a server-side pending-chapter plan with block/image counts, glossary guidance and dispatch instructions, get_pdf_chapter_blocks for per-chapter PDF block counts, and verify_translation for server-side end-to-end verification (hard checks plus content-quality warnings for coverage/CJK ratio, Markdown structure, missing normalized numbers, missing glossary targets and image placeholder order; strict=true fails on warnings), export_book for Markdown/JSON/ZIP download URLs, and create_backup for a full workspace backup ZIP download URL. API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64); MCP chunked upload: begin_upload -> upload_file_chunk -> finish_upload (abort with abort_upload).",
     });
   }
 

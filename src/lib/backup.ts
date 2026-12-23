@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { TRANSLATIONS_DIR } from "@/lib/translations";
+import { IMAGE_WORKFLOW_FILE } from "@/lib/image-workflow";
 import { mimeForName, UPLOADS_DIR } from "@/lib/uploads";
 import { MCP_UPLOADS_DIR_NAME } from "@/lib/upload-sessions";
 import { ZipWriter } from "@/lib/zip";
@@ -12,6 +13,18 @@ import {
 } from "@/lib/archive-files";
 
 export const BACKUP_FORMAT_VERSION = 1;
+
+/**
+ * Per-book workflow leases, failure history and thumbnail caches are local
+ * runtime state; they must not be restored from a backup archive.
+ */
+export function isBackupExcludedTranslationPath(relative: string): boolean {
+  const normalized = relative.replace(/\\/g, "/");
+  const segments = normalized.split("/");
+  if (segments.includes(".thumb-cache")) return true;
+  if (segments.includes(IMAGE_WORKFLOW_FILE)) return true;
+  return false;
+}
 
 export interface BackupManifest {
   version: number;
@@ -85,7 +98,9 @@ export async function summarizeBackupSources(
 ): Promise<BackupSourceSummary> {
   const translationsDir = options.translationsDir ?? TRANSLATIONS_DIR;
   const uploadsDir = options.uploadsDir ?? UPLOADS_DIR;
-  const translationFiles = await walkRegularFiles(translationsDir, { skipTransient: true });
+  const translationFiles = (
+    await walkRegularFiles(translationsDir, { skipTransient: true })
+  ).filter((file) => !isBackupExcludedTranslationPath(file.relative));
   const books = countBooksFromFiles(translationFiles);
   const uploadFiles = (await walkRegularFiles(uploadsDir, { skipTransient: true })).filter(
     (file) => !file.relative.split("/").includes(MCP_UPLOADS_DIR_NAME),
@@ -132,9 +147,9 @@ export async function createBackupArchive(
   const writer = await ZipWriter.create(temp.filePath);
   try {
     let filesAdded = 0;
-    const translationFiles = await walkRegularFiles(translationsDir, {
-      skipTransient: true,
-    });
+    const translationFiles = (
+      await walkRegularFiles(translationsDir, { skipTransient: true })
+    ).filter((file) => !isBackupExcludedTranslationPath(file.relative));
     const books = countBooksFromFiles(translationFiles);
 
     for (const file of translationFiles) {
