@@ -107,6 +107,13 @@ interface BookRecord {
   translatedPdfFile?: string;
   translatedPdfUpdatedAt?: string;
   pdfBuildError?: string;
+  preprocess?: {
+    stage: string;
+    label: string;
+    progress: number;
+    startedAt?: string;
+    updatedAt?: string;
+  };
   chapters: ChapterRecord[];
 }
 
@@ -238,6 +245,33 @@ function uploadWithProgress<T>(
     xhr.onabort = () => reject(new Error("上传已取消"));
     xhr.send(form);
   });
+}
+
+async function waitForBookPreprocess(
+  bookId: string,
+  onUpdate: (book: BookRecord) => void,
+  timeoutMs = 15 * 60 * 1000,
+): Promise<BookRecord> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const data = await api<{ book: BookRecord }>(
+        `/api/books/${encodeURIComponent(bookId)}`,
+      );
+      const book = data.book;
+      onUpdate(book);
+      if (book.preprocess?.stage === "done") return book;
+      if (book.status === "error" || book.preprocess?.stage === "error") {
+        throw new Error(book.preprocess?.label || book.message || "原文解析失败");
+      }
+      if (!book.preprocess && book.chapters.length > 0) return book;
+    } catch (error) {
+      const message = errorMessage(error);
+      if (!/Book not found|HTTP 404/.test(message)) throw error;
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 400));
+  }
+  throw new Error("解析超时，请稍后在书库中查看进度");
 }
 
 function formatBytes(n?: number | null): string {
@@ -500,6 +534,8 @@ export default function ShuyiApp() {
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadStage, setUploadStage] = useState<"idle" | "uploading" | "processing">("idle");
+  const [uploadProcessLabel, setUploadProcessLabel] = useState<string | null>(null);
+  const [uploadProcessProgress, setUploadProcessProgress] = useState<number | null>(null);
   const [uploadingName, setUploadingName] = useState<string | null>(null);
   const [uploadingSize, setUploadingSize] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -1011,20 +1047,33 @@ export default function ShuyiApp() {
     setUploadingName(file.name);
     setUploadingSize(file.size);
     setUploadProgress(0);
+    setUploadProcessLabel(null);
+    setUploadProcessProgress(null);
     setUploadStage("uploading");
+    let phase: "uploading" | "processing" = "uploading";
     try {
       const form = new FormData();
       form.append("file", file);
-      const data = await uploadWithProgress<{ file: UploadRecord }>(
-        "/api/upload",
-        form,
-        (loaded, total) => {
-          const pct =
-            total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
-          setUploadProgress(pct);
-          if (pct >= 100) setUploadStage("processing");
-        },
-      );
+      const data = await uploadWithProgress<{
+        file: UploadRecord;
+        translation?: {
+          ready: boolean;
+          processing?: boolean;
+          bookPath: string;
+          chapters?: number;
+          message: string;
+          error?: string;
+        };
+      }>("/api/upload", form, (loaded, total) => {
+        const pct =
+          total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+        setUploadProgress(pct);
+        if (pct >= 100) {
+          phase = "processing";
+          setUploadStage("processing");
+          setUploadProcessLabel("正在保存文件…");
+        }
+      });
       setUploads((prev) => [
         data.file,
         ...prev.filter((item) => item.id !== data.file.id),
@@ -1033,20 +1082,36 @@ export default function ShuyiApp() {
       setSelectedUploadId(data.file.id);
       setSelectedBookId(null);
       setExpandedBookId(data.file.id);
-      setUploadDialogOpen(false);
       const isTranslatable = [".epub", ".pdf", ".mobi", ".azw3"].includes(
         data.file.extension.toLowerCase(),
       );
       if (isTranslatable) {
+        if (data.translation?.processing) {
+          phase = "processing";
+          setUploadStage("processing");
+          setUploadProcessLabel(
+            data.translation.message || "正在后台解析原文…",
+          );
+          setUploadProcessProgress(null);
+          await waitForBookPreprocess(data.file.id, (book) => {
+            setUploadProcessLabel(
+              book.preprocess?.label ?? book.message ?? "正在解析原文…",
+            );
+            setUploadProcessProgress(book.preprocess?.progress ?? null);
+          });
+        } else if (data.translation && !data.translation.ready) {
+          throw new Error(data.translation.error || "原文解析失败");
+        }
         window.setTimeout(() => void refreshBooks(true), 150);
         window.setTimeout(() => void refreshBooks(true), 400);
         window.setTimeout(() => void refreshBooks(true), 1500);
         window.setTimeout(() => void refreshBooks(true), 4000);
       }
+      setUploadDialogOpen(false);
       showPolishedToast({
         title: "上传成功",
         description: isTranslatable
-          ? `${data.file.name} · 已自动通知大模型翻译为中文`
+          ? `${data.file.name} · 原文已解析，已自动通知大模型翻译为中文`
           : `${data.file.name} · ${formatBytes(data.file.size)}`,
         rimVariant: "success",
       });
@@ -1054,7 +1119,7 @@ export default function ShuyiApp() {
       const message = errorMessage(error);
       setUploadError(message);
       showPolishedToast({
-        title: "上传失败",
+        title: phase === "processing" ? "原文解析失败" : "上传失败",
         description: message,
         rimVariant: "destructive",
       });
@@ -1062,6 +1127,8 @@ export default function ShuyiApp() {
       setUploading(false);
       setUploadProgress(null);
       setUploadStage("idle");
+      setUploadProcessLabel(null);
+      setUploadProcessProgress(null);
       setUploadingName(null);
       setUploadingSize(0);
     }
@@ -3325,7 +3392,7 @@ export default function ShuyiApp() {
                 <p className="text-sm font-medium">
                   {uploading
                     ? uploadStage === "processing"
-                      ? "正在解析文件…"
+                      ? (uploadProcessLabel ?? "正在解析文件…")
                       : `正在上传… ${uploadProgress ?? 0}%`
                     : "拖拽文件到这里，或点击选择文件"}
                 </p>
@@ -3354,19 +3421,24 @@ export default function ShuyiApp() {
                   </span>
                   <span className="shrink-0 tabular-nums text-muted-foreground">
                     {uploadStage === "processing"
-                      ? "解析中…"
+                      ? uploadProcessProgress != null
+                        ? `${uploadProcessProgress}%`
+                        : "解析中…"
                       : `${uploadProgress ?? 0}%`}
                   </span>
                 </div>
                 <HaloProgress
                   className="mt-2"
                   value={
-                    uploadStage === "processing" ? null : (uploadProgress ?? 0)
+                    uploadStage === "processing"
+                      ? uploadProcessProgress
+                      : (uploadProgress ?? 0)
                   }
                 />
                 <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
                   {uploadStage === "processing"
-                    ? "文件已上传，正在解析与预处理（EPUB / PDF / MOBI 可能需要几秒）…"
+                    ? (uploadProcessLabel ??
+                      "文件已上传，正在后台解析（解压、提取章节、封面、图片）…")
                     : `已上传 ${formatBytes(
                         Math.round(
                           (uploadingSize * (uploadProgress ?? 0)) / 100,

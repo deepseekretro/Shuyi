@@ -24,7 +24,8 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3
 ## 上传接口
 
 - `POST /api/upload`：`multipart/form-data`（字段 `file`），或 JSON `{ "filename": "a.md", "content": "..." }` / `{ "filename": "a.png", "content_base64": "..." }`
-  - 上传 `.epub` / `.pdf` / `.mobi` / `.azw3` 时自动启动翻译流程（配置了 Webhook 时通知 Webhook，否则等待 MCP 驱动）
+  - `multipart/form-data` 采用流式写盘，不把整块文件读入内存；超过上限立即中止、清理临时文件并返回 413
+  - 上传 `.epub` / `.pdf` / `.mobi` / `.azw3` 时立即返回，原文解析在后台进行；前端轮询 `GET /api/books/[id]` 的 `book.preprocess`（`stage` / `label` / `progress`）显示「读取 → 解压/解析 → 提取章节与图片 → 封面 → 写入 → 生成目录 → 完成」等细分阶段；解析完成后自动启动翻译流程（配置了 Webhook 时通知 Webhook，否则等待 MCP 驱动）
 - `GET /api/uploads`：列出上传文件
 - `GET /api/uploads/[id-or-storedName]`：读取 / 下载文件（`?download=1` 强制附件下载）
 - `DELETE /api/uploads/[id-or-storedName]`：删除上传文件
@@ -36,7 +37,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3
 翻译由大模型驱动，不使用机器翻译接口：
 
 1. 上传 `.epub`、`.pdf` 或 `.mobi`（含 `.azw3`）后，包装器解析原文，按章节（PDF 按页 / 分块，MOBI 按 spine）拆分为 `translations/<uploadId>/source/NNNN.md`，写入 `book.json`；配置了 `LIBREGET_NOTIFY_WEBHOOK` 时发送 `book.translate_requested` Webhook（携带本批章节列表 `batchChapters`），未配置时书籍保持「等待大模型通过 MCP 翻译」，由 MCP 直接驱动。
-2. 上传（`POST /api/upload` 或 MCP `upload_file`）时会先同步完成预处理：解析 EPUB/PDF/MOBI、提取封面与全部插图、写出 `source/NNNN.md`、`book.json`、`toc.md`、`README.md`，完成后才返回；MCP `get_translation_job` 也会等待预处理结束。
+2. 预处理会解析 EPUB/PDF/MOBI、提取封面与全部插图、写出 `source/NNNN.md`、`book.json`、`toc.md`、`README.md`；网页 `POST /api/upload` 立即返回并在后台预处理（可通过 `book.preprocess` 查看阶段与进度），MCP `upload_file` 会等待预处理完成后再返回，MCP `get_translation_job` 也会等待预处理结束。
 3. 大模型只需调用 `get_translation_job` 获取任务与 `prompt`（已包含整书翻译、图片占位保留、插图文字翻译重建、书名、作者名与目录标题翻译要求），通过 `read_virtual_file` 读取原文，翻译为简体中文后用 `save_translation_chapter` 写回 `chapters/NNNN.md`；保存时必须同时传入中文 `title`，并调用 `update_translation_titles` 更新中文书名 `titleZh`、中文作者名 `authorZh` 与全部章节标题，确保 `toc.md`、`README.md` 与界面书名、作者、目录均为中文。
 4. 插图处理：逐张调用 `get_book_image` 把图片直接交给多模态模型查看（不要使用 OCR 工具），将图中外文文字翻译为简体中文并重建图片，再调用 `save_book_image` 提交 `image_base64` 或 `svg`；没有外文文字或已是中文的图片传 `mark_skipped: true`。`get_translation_job` 返回 `pendingImages`，全部处理完后为空。
 5. 每保存一章更新进度；配置了 Webhook 时，当前批次完成后发送下一批 `book.translate_requested`，全部完成后发送 `book.translated`；未配置 Webhook 时不会报错，全部由 MCP 驱动。

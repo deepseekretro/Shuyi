@@ -378,7 +378,10 @@ function blocksFromLines(
  * Extract text from a PDF using pdfjs-dist (pure JS, no system poppler needed).
  * Returns per-page heading/paragraph blocks suitable for model translation.
  */
-export async function extractPdf(filePath: string): Promise<ExtractedPdf> {
+export async function extractPdf(
+  filePath: string,
+  onProgress?: (page: number, total: number) => void | Promise<void>,
+): Promise<ExtractedPdf> {
   const data = new Uint8Array(await fs.readFile(filePath));
   const task = getDocument({
     data,
@@ -444,6 +447,7 @@ export async function extractPdf(filePath: string): Promise<ExtractedPdf> {
       const lines = buildLines(items);
       rawPages.push({ pageNumber, width, height, rotation, lines });
       page.cleanup();
+      await onProgress?.(pageNumber, doc.numPages);
     }
 
     // Drop running headers/footers repeated across most pages.

@@ -249,6 +249,52 @@ export async function saveUpload(input: {
   };
 }
 
+export async function saveUploadFromPath(input: {
+  filename: string;
+  tempPath: string;
+  size: number;
+  mime?: string;
+  id?: string;
+}): Promise<UploadRecord> {
+  if (input.size <= 0) {
+    throw new Error("Uploaded file is empty");
+  }
+  if (input.size > MAX_UPLOAD_BYTES) {
+    throw new Error(`File too large: max ${formatUploadLimit()}`);
+  }
+  await ensureUploadsDir();
+  const id = input.id || randomUUID().replace(/-/g, "").slice(0, 12);
+  let name = sanitizeFilename(input.filename);
+  if (!path.extname(name)) {
+    const handle = await fs.open(input.tempPath, "r");
+    try {
+      const head = Buffer.alloc(4096);
+      const { bytesRead } = await handle.read(head, 0, head.length, 0);
+      const sniffed = sniffExtension(head.subarray(0, bytesRead));
+      if (sniffed) name = `${name}${sniffed}`;
+    } finally {
+      await handle.close();
+    }
+  }
+  const storedName = `${id}__${name}`;
+  const filePath = path.join(UPLOADS_DIR, storedName);
+  await fs.rename(input.tempPath, filePath);
+  const detectedMime = mimeForName(name);
+  const finalMime =
+    input.mime && input.mime !== "application/octet-stream"
+      ? input.mime
+      : detectedMime;
+  return {
+    id,
+    name,
+    storedName,
+    size: input.size,
+    mime: finalMime,
+    uploadedAt: new Date().toISOString(),
+    extension: path.extname(name).toLowerCase(),
+  };
+}
+
 export async function listUploads(): Promise<UploadRecord[]> {
   await ensureUploadsDir();
   const entries = await fs.readdir(UPLOADS_DIR, { withFileTypes: true });

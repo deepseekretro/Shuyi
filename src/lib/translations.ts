@@ -44,6 +44,32 @@ const PDF_DOC_MAX_CHARS = Math.max(
 
 export type BookStatus = "translating" | "done" | "error";
 
+export type PreprocessStage =
+  | "queued"
+  | "reading"
+  | "unpacking"
+  | "extracting"
+  | "chapters"
+  | "cover"
+  | "writing"
+  | "toc"
+  | "done"
+  | "error";
+
+export interface PreprocessState {
+  stage: PreprocessStage;
+  label: string;
+  progress: number;
+  startedAt: string;
+  updatedAt: string;
+}
+
+type ExtractProgress = (update: {
+  stage: PreprocessStage;
+  label: string;
+  progress: number;
+}) => void | Promise<void>;
+
 export interface ChapterRecord {
   id: string;
   index: number;
@@ -84,6 +110,7 @@ export interface BookRecord {
   translatedPdfFile?: string;
   translatedPdfUpdatedAt?: string;
   pdfBuildError?: string;
+  preprocess?: PreprocessState;
   chapters: ChapterRecord[];
 }
 
@@ -656,7 +683,10 @@ async function extractEpubCover(filePath: string): Promise<CoverImage | null> {
   }
 }
 
-async function extractEpub(filePath: string): Promise<{
+async function extractEpub(
+  filePath: string,
+  onProgress?: ExtractProgress,
+): Promise<{
   title: string;
   author?: string;
   language?: string;
@@ -668,6 +698,11 @@ async function extractEpub(filePath: string): Promise<{
     await execFileAsync("unzip", ["-q", "-o", filePath, "-d", tempDir], {
       timeout: 60000,
       maxBuffer: 20 * 1024 * 1024,
+    });
+    await onProgress?.({
+      stage: "unpacking",
+      label: "正在解析 EPUB 目录结构…",
+      progress: 12,
     });
     const container = await fs.readFile(path.join(tempDir, "META-INF", "container.xml"), "utf8");
     const rootfile = /full-path="([^"]+)"/i.exec(container)?.[1];
@@ -683,7 +718,13 @@ async function extractEpub(filePath: string): Promise<{
     const root = path.resolve(tempDir);
     const isInside = (candidate: string) =>
       candidate === root || candidate.startsWith(`${root}${path.sep}`);
-    for (const href of parsed.spine) {
+    for (let spineIndex = 0; spineIndex < parsed.spine.length; spineIndex += 1) {
+      const href = parsed.spine[spineIndex];
+      await onProgress?.({
+        stage: "chapters",
+        label: `正在提取章节与图片（${spineIndex + 1}/${parsed.spine.length}）…`,
+        progress: 15 + Math.round((spineIndex / Math.max(1, parsed.spine.length)) * 55),
+      });
       const cleanHref = href.split("#")[0];
       const file = path.resolve(opfDir, cleanHref);
       if (!isInside(file)) continue;
@@ -743,6 +784,11 @@ async function extractEpub(filePath: string): Promise<{
       }
       documents.push({ href: cleanHref, blocks });
     }
+    await onProgress?.({
+      stage: "cover",
+      label: "正在提取封面…",
+      progress: 78,
+    });
     let cover: CoverImage | undefined;
     const coverFile = await findEpubCoverFile(tempDir, opfPath, parsed.coverHref);
     if (coverFile) {
@@ -870,7 +916,10 @@ async function extractMobiCover(filePath: string): Promise<CoverImage | null> {
   }
 }
 
-async function extractMobi(filePath: string): Promise<{
+async function extractMobi(
+  filePath: string,
+  onProgress?: ExtractProgress,
+): Promise<{
   title: string;
   author?: string;
   language?: string;
@@ -882,6 +931,11 @@ async function extractMobi(filePath: string): Promise<{
   let parser: MobiParser | null = null;
   try {
     parser = await openMobiParser(filePath, tempDir);
+    await onProgress?.({
+      stage: "unpacking",
+      label: "正在解析 MOBI 目录结构…",
+      progress: 12,
+    });
     const metadata = mobiMetadataFields(parser.getMetadata());
     const spine = parser.getSpine() as Array<{
       id: string;
@@ -934,7 +988,13 @@ async function extractMobi(filePath: string): Promise<{
     const isInside = (candidate: string) =>
       candidate === root || candidate.startsWith(`${root}${path.sep}`);
 
-    for (const chapter of spine) {
+    for (let spineIndex = 0; spineIndex < spine.length; spineIndex += 1) {
+      const chapter = spine[spineIndex];
+      await onProgress?.({
+        stage: "chapters",
+        label: `正在提取章节与图片（${spineIndex + 1}/${spine.length}）…`,
+        progress: 15 + Math.round((spineIndex / Math.max(1, spine.length)) * 55),
+      });
       let processed;
       try {
         processed = parser.loadChapter(chapter.id);
@@ -1004,6 +1064,11 @@ async function extractMobi(filePath: string): Promise<{
       documents.push({ href: "chapter-0", blocks: leadingBlocks });
     }
 
+    await onProgress?.({
+      stage: "cover",
+      label: "正在提取封面…",
+      progress: 78,
+    });
     let cover: CoverImage | undefined;
     try {
       const coverPath = parser.getCoverImage();
@@ -1041,9 +1106,12 @@ async function extractMobi(filePath: string): Promise<{
   }
 }
 
-async function extractMobiBook(filePath: string): Promise<ExtractedBook> {
+async function extractMobiBook(
+  filePath: string,
+  onProgress?: ExtractProgress,
+): Promise<ExtractedBook> {
   try {
-    const mobi = await extractMobi(filePath);
+    const mobi = await extractMobi(filePath, onProgress);
     return { ...mobi, sourceType: "mobi" };
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
@@ -1157,12 +1225,26 @@ function pdfPageToDocuments(page: {
   return documents;
 }
 
-async function extractPdfBook(filePath: string): Promise<ExtractedBook> {
-  const pdf = await extractPdf(filePath);
+async function extractPdfBook(
+  filePath: string,
+  onProgress?: ExtractProgress,
+): Promise<ExtractedBook> {
+  const pdf = await extractPdf(filePath, async (page, total) => {
+    await onProgress?.({
+      stage: "extracting",
+      label: `正在解析 PDF 页面（${page}/${total}）…`,
+      progress: 10 + Math.round((page / Math.max(1, total)) * 60),
+    });
+  });
   const documents: ExtractedDocument[] = [];
   for (const page of pdf.pages) {
     documents.push(...pdfPageToDocuments(page));
   }
+  await onProgress?.({
+    stage: "cover",
+    label: "正在生成 PDF 封面…",
+    progress: 78,
+  });
   const cover = (await renderPdfCover(filePath)) ?? undefined;
   return {
     title: pdf.title,
@@ -1175,15 +1257,37 @@ async function extractPdfBook(filePath: string): Promise<ExtractedBook> {
   };
 }
 
-async function extractBook(upload: UploadRecord): Promise<ExtractedBook> {
+function friendlyPreprocessError(
+  sourceType: "epub" | "pdf" | "mobi",
+  rawMessage: string,
+): string {
+  if (/[\u4e00-\u9fff]/.test(rawMessage) && rawMessage.length <= 120) {
+    return rawMessage;
+  }
+  if (/password|encrypt/i.test(rawMessage)) {
+    return "文件受密码保护，无法解析";
+  }
+  if (sourceType === "pdf") {
+    return "PDF 解析失败：文件可能已损坏或不是有效的 PDF 文件";
+  }
+  if (sourceType === "mobi") {
+    return "MOBI 解析失败：文件可能已损坏或不是有效的 MOBI / AZW3 文件";
+  }
+  return "EPUB 解析失败：文件可能已损坏或不是有效的 EPUB 文件";
+}
+
+async function extractBook(
+  upload: UploadRecord,
+  onProgress?: ExtractProgress,
+): Promise<ExtractedBook> {
   const extension = upload.extension.toLowerCase();
   if (extension === ".pdf") {
-    return extractPdfBook(uploadFilePath(upload));
+    return extractPdfBook(uploadFilePath(upload), onProgress);
   }
   if (extension === ".mobi" || extension === ".azw3") {
-    return extractMobiBook(uploadFilePath(upload));
+    return extractMobiBook(uploadFilePath(upload), onProgress);
   }
-  const epub = await extractEpub(uploadFilePath(upload));
+  const epub = await extractEpub(uploadFilePath(upload), onProgress);
   return { ...epub, sourceType: "epub" };
 }
 
@@ -2854,6 +2958,13 @@ export async function translateBook(
     await fs.mkdir(path.join(targetDir, "source"), { recursive: true });
     await fs.mkdir(path.join(targetDir, "images"), { recursive: true });
 
+    const preprocessStartedAt = now;
+    const initialLabel =
+      sourceType === "pdf"
+        ? "正在读取 PDF 文件…"
+        : sourceType === "mobi"
+          ? "正在读取 MOBI 文件…"
+          : "正在读取 EPUB 文件…";
     const preparing: BookRecord = {
       id,
       uploadId: upload.id,
@@ -2863,12 +2974,14 @@ export async function translateBook(
       targetLang: "zh-CN",
       status: "translating",
       progress: 0,
-      message:
-        sourceType === "pdf"
-          ? "正在解析 PDF 原文…"
-          : sourceType === "mobi"
-            ? "正在解析 MOBI 原文…"
-            : "正在解析 EPUB 原文…",
+      message: initialLabel,
+      preprocess: {
+        stage: "queued",
+        label: initialLabel,
+        progress: 2,
+        startedAt: preprocessStartedAt,
+        updatedAt: now,
+      },
       totalDocuments: 0,
       translatedDocuments: 0,
       createdAt: now,
@@ -2879,9 +2992,40 @@ export async function translateBook(
     };
     await writeJson(path.join(targetDir, "book.json"), preparing);
 
+    let lastPreprocessWrite = 0;
+    let lastPreprocessStage = "";
+    const reportPreprocess: ExtractProgress = async (update) => {
+      if (cancelledBookIds.has(id)) return;
+      const nowMs = Date.now();
+      if (
+        update.stage === lastPreprocessStage &&
+        nowMs - lastPreprocessWrite < 250
+      ) {
+        return;
+      }
+      lastPreprocessWrite = nowMs;
+      lastPreprocessStage = update.stage;
+      const progress = Math.max(0, Math.min(100, Math.round(update.progress)));
+      preparing.preprocess = {
+        stage: update.stage,
+        label: update.label,
+        progress,
+        startedAt: preprocessStartedAt,
+        updatedAt: new Date().toISOString(),
+      };
+      preparing.message = update.label;
+      preparing.updatedAt = new Date().toISOString();
+      await writeJson(path.join(targetDir, "book.json"), preparing);
+    };
+
     let extracted: ExtractedBook;
     try {
-      extracted = await extractBook(upload);
+      await reportPreprocess({
+        stage: "reading",
+        label: initialLabel,
+        progress: 5,
+      });
+      extracted = await extractBook(upload, reportPreprocess);
       assertNotCancelled();
       if (extracted.documents.length === 0) {
         throw new Error(
@@ -2894,11 +3038,21 @@ export async function translateBook(
       }
     } catch (error) {
       if (cancelledBookIds.has(id)) throw error;
+      console.error("[translate] preprocess failed", id, error);
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      const message = friendlyPreprocessError(sourceType, rawMessage);
       const failed: BookRecord = {
         ...preparing,
         status: "error",
         progress: 0,
-        message: error instanceof Error ? error.message : String(error),
+        message,
+        preprocess: {
+          stage: "error",
+          label: message,
+          progress: 0,
+          startedAt: preprocessStartedAt,
+          updatedAt: new Date().toISOString(),
+        },
         updatedAt: new Date().toISOString(),
       };
       await writeJson(path.join(targetDir, "book.json"), failed);
@@ -2912,13 +3066,40 @@ export async function translateBook(
       throw error;
     }
 
-    for (const image of extracted.images ?? []) {
+    const extractedImages = extracted.images ?? [];
+    await reportPreprocess({
+      stage: "writing",
+      label: `正在写入图片与章节（0/${extractedImages.length + extracted.documents.length}）…`,
+      progress: 82,
+    });
+    for (let imageIndex = 0; imageIndex < extractedImages.length; imageIndex += 1) {
+      const image = extractedImages[imageIndex];
       await fs.writeFile(path.join(targetDir, "images", image.id), image.data);
+      if (
+        (imageIndex + 1) % 10 === 0 ||
+        imageIndex + 1 === extractedImages.length
+      ) {
+        await reportPreprocess({
+          stage: "writing",
+          label: `正在写入图片（${imageIndex + 1}/${extractedImages.length}）…`,
+          progress: 82 + Math.round(((imageIndex + 1) / extractedImages.length) * 6),
+        });
+      }
     }
 
     const chapters: ChapterRecord[] = [];
     for (let docIndex = 0; docIndex < extracted.documents.length; docIndex += 1) {
       const doc = extracted.documents[docIndex];
+      if (
+        docIndex % 5 === 0 ||
+        docIndex + 1 === extracted.documents.length
+      ) {
+        await reportPreprocess({
+          stage: "writing",
+          label: `正在写入章节（${docIndex + 1}/${extracted.documents.length}）…`,
+          progress: 88 + Math.round(((docIndex + 1) / extracted.documents.length) * 7),
+        });
+      }
       const chapterId = String(docIndex + 1).padStart(4, "0");
       const sourceFile = `source/${chapterId}.md`;
       await fs.writeFile(path.join(targetDir, sourceFile), sourceMarkdownFromDoc(doc), "utf8");
@@ -2973,7 +3154,14 @@ export async function translateBook(
       await fs.writeFile(path.join(targetDir, coverFile), extracted.cover.data);
     }
 
+    await reportPreprocess({
+      stage: "toc",
+      label: "正在生成目录与简介…",
+      progress: 97,
+    });
+
     const title = extracted.title || fallbackTitle;
+    const parsedAt = new Date().toISOString();
     const initial: BookRecord = {
       ...preparing,
       title,
@@ -2990,15 +3178,22 @@ export async function translateBook(
       message: autoDispatchBatches()
         ? `已通知大模型翻译（0/${chapters.length} 章）…`
         : `等待大模型通过 MCP 翻译（0/${chapters.length} 章）…`,
+      preprocess: {
+        stage: "done",
+        label: `原文解析完成（${chapters.length} 章${extractedImages.length ? `、${extractedImages.length} 张图片` : ""}）`,
+        progress: 100,
+        startedAt: preprocessStartedAt,
+        updatedAt: parsedAt,
+      },
       totalDocuments: chapters.length,
       translatedDocuments: 0,
-      updatedAt: new Date().toISOString(),
+      updatedAt: parsedAt,
       chapters,
     };
     const batch = pickBatch(initial);
     initial.currentBatch = batch;
-    await writeJson(path.join(targetDir, "book.json"), initial);
     await writeTocAndReadme(initial);
+    await writeJson(path.join(targetDir, "book.json"), initial);
 
     if (autoDispatchBatches()) {
       const notified = await notifyTranslationBatch(initial, batch).catch((error) => {

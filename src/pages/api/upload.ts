@@ -1,10 +1,14 @@
 import type { APIRoute } from "astro";
+import fs from "node:fs/promises";
+import { UploadTooLargeError, streamMultipartFile } from "@/lib/multipart";
 import { translateBook } from "@/lib/translations";
 import {
   MAX_UPLOAD_BYTES,
   formatUploadLimit,
   isTranslatableExtension,
   saveUpload,
+  saveUploadFromPath,
+  type UploadRecord,
 } from "@/lib/uploads";
 
 export const prerender = false;
@@ -24,20 +28,29 @@ export const POST: APIRoute = async ({ request }) => {
     }
 
     const contentType = request.headers.get("content-type") || "";
-    let filename = "";
-    let data: Buffer | null = null;
-    let mime: string | undefined;
+    let record: UploadRecord;
 
     if (contentType.includes("multipart/form-data")) {
-      const form = await request.formData();
-      const file = form.get("file");
-      if (!file || typeof file === "string" || typeof file.arrayBuffer !== "function") {
-        return errorResponse("Missing multipart field: file");
+      let streamed;
+      try {
+        streamed = await streamMultipartFile(request);
+      } catch (error) {
+        if (error instanceof UploadTooLargeError) {
+          return errorResponse(error.message, 413);
+        }
+        throw error;
       }
-      const blob = file as File;
-      filename = String(form.get("filename") || blob.name || "file");
-      mime = blob.type || undefined;
-      data = Buffer.from(await blob.arrayBuffer());
+      try {
+        record = await saveUploadFromPath({
+          filename: streamed.filename || streamed.fields.filename || "file",
+          tempPath: streamed.tempPath,
+          size: streamed.size,
+          mime: streamed.mime,
+        });
+      } catch (error) {
+        await fs.unlink(streamed.tempPath).catch(() => undefined);
+        throw error;
+      }
     } else if (contentType.includes("application/json")) {
       const body = (await request.json().catch(() => null)) as
         | {
@@ -50,8 +63,9 @@ export const POST: APIRoute = async ({ request }) => {
           }
         | null;
       if (!body) return errorResponse("Invalid JSON body");
-      filename = String(body.filename || body.name || "file");
-      mime = body.mime || body.mime_type || undefined;
+      const filename = String(body.filename || body.name || "file");
+      const mime = body.mime || body.mime_type || undefined;
+      let data: Buffer;
       if (typeof body.content_base64 === "string") {
         const b64 = body.content_base64.replace(/^data:[^;]+;base64,/, "");
         data = Buffer.from(b64, "base64");
@@ -60,6 +74,16 @@ export const POST: APIRoute = async ({ request }) => {
       } else {
         return errorResponse("Provide multipart field 'file', or JSON 'content' / 'content_base64'");
       }
+      if (data.length === 0) {
+        return errorResponse("Uploaded file is empty");
+      }
+      if (data.length > MAX_UPLOAD_BYTES) {
+        return errorResponse(
+          `File too large: max ${formatUploadLimit()}`,
+          413,
+        );
+      }
+      record = await saveUpload({ filename, data, mime });
     } else {
       return errorResponse(
         "Unsupported Content-Type. Use multipart/form-data (field 'file') or application/json",
@@ -67,21 +91,11 @@ export const POST: APIRoute = async ({ request }) => {
       );
     }
 
-    if (!data || data.length === 0) {
-      return errorResponse("Uploaded file is empty");
-    }
-    if (data.length > MAX_UPLOAD_BYTES) {
-      return errorResponse(
-        `File too large: max ${formatUploadLimit()}`,
-        413,
-      );
-    }
-
-    const record = await saveUpload({ filename, data, mime });
     const translatable = isTranslatableExtension(record.extension);
     let translation:
       | {
           ready: boolean;
+          processing?: boolean;
           bookPath: string;
           chapters?: number;
           tocPath?: string;
@@ -90,27 +104,21 @@ export const POST: APIRoute = async ({ request }) => {
         }
       | undefined;
     if (translatable) {
-      try {
-        // Preprocess synchronously: parse EPUB/PDF/MOBI, extract cover, write
-        // source/*.md, book.json, toc.md and README.md before responding so
-        // MCP clients only need to translate.
-        const book = await translateBook(record.id);
-        translation = {
-          ready: true,
-          bookPath: `/library/${record.id}`,
-          chapters: book.chapters.length,
-          tocPath: `/library/${record.id}/toc.md`,
-          message: `原文已解析并生成 ${book.chapters.length} 个章节，可通过 MCP 直接开始翻译`,
-        };
-      } catch (error) {
-        console.error("[upload] preprocess failed", record.id, error);
-        translation = {
-          ready: false,
-          bookPath: `/library/${record.id}`,
-          message: "文件已上传，但原文解析失败",
-          error: error instanceof Error ? error.message : String(error),
-        };
-      }
+      // Preprocess in the background so large EPUB/PDF/MOBI uploads do not
+      // hold the HTTP request open. The frontend polls GET /api/books/[id]
+      // and reads book.preprocess for stage/progress updates.
+      void translateBook(record.id).catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/deleted/i.test(message)) {
+          console.error("[upload] preprocess failed", record.id, error);
+        }
+      });
+      translation = {
+        ready: false,
+        processing: true,
+        bookPath: `/library/${record.id}`,
+        message: "文件已上传，正在后台解析原文…",
+      };
     }
     return Response.json(
       {
