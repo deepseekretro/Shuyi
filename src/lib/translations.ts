@@ -1739,7 +1739,8 @@ async function saveTranslationChapterUnlocked(
         chapter,
         finalContent,
       );
-      if (updated > 0 || Object.keys(store.blocks).length > 0) {
+      const deferRebuild = process.env.LIBREGET_DEFER_PDF_REBUILD === "true";
+      if (!deferRebuild && (updated > 0 || Object.keys(store.blocks).length > 0)) {
         await rebuildTranslatedPdf(book, store);
       }
     } catch (error) {
@@ -1749,6 +1750,17 @@ async function saveTranslationChapterUnlocked(
   }
 
   if (pending.length === 0) {
+    if (book.sourceType === "pdf" && process.env.LIBREGET_DEFER_PDF_REBUILD === "true") {
+      try {
+        const store = await readPdfTranslationStore(book.id);
+        if (Object.keys(store.blocks).length > 0) {
+          await rebuildTranslatedPdf(book, store);
+        }
+      } catch (error) {
+        book.pdfBuildError = error instanceof Error ? error.message : String(error);
+        console.error("[pdf] final rebuild translated pdf failed", error);
+      }
+    }
     book.status = "done";
     book.progress = 100;
     book.message = "翻译完成";

@@ -132,3 +132,5 @@ HOST=127.0.0.1 PORT=4321 node --env-file=.env dist/server/entry.mjs
 ```
 
 `pnpm dev` / `pnpm build` 会先执行 `scripts/prepare-pdfjs.mjs`，把 `pdfjs-dist` 的 worker、cmaps 与 standard_fonts 复制到 `public/pdfjs/`（已 gitignore），供浏览器端 PDF 阅读器离线加载。中文字体默认读取 `assets/fonts/NotoSansSC-Regular.otf` 与 `NotoSansSC-Bold.otf`，也可用 `LIBREGET_FONT_DIR` 指定字体目录。
+
+批量翻译 PDF 书籍时，可设置 `LIBREGET_DEFER_PDF_REBUILD=true`：逐章保存只写入译文与 `pdf-translations.json`，跳过每章重建整本 `translated.pdf`，等最后一章保存完成后再统一重建一次，避免数百章串行重建导致保存排队。
