@@ -2031,7 +2031,7 @@ export default function ShuyiApp() {
                     )
                   ) : (
                     <p className="text-[10px] text-muted-foreground">
-                      非 EPUB / PDF / MOBI 文件
+                      非 EPUB / PDF / MOBI / AZW3 文件
                     </p>
                   )}
                 </div>
@@ -2631,7 +2631,7 @@ export default function ShuyiApp() {
                           </div>
                         ) : (
                           <p className="px-2 py-2 text-[11px] text-muted-foreground">
-                            非 EPUB / PDF / MOBI 文件，仅支持上传与 MCP 读取。
+                            非 EPUB / PDF / MOBI / AZW3 文件，仅支持上传与 MCP 读取。
                           </p>
                         )}
                       </div>
@@ -3213,7 +3213,7 @@ export default function ShuyiApp() {
                   上传文件
                 </p>
                 <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                  文件保存在本机 uploads 目录，可通过 MCP 接口让大模型读取；上传 EPUB / PDF / MOBI 会自动开始中文翻译。
+                  文件保存在本机 uploads 目录，可通过 MCP 接口让大模型读取；上传 EPUB / PDF / MOBI / AZW3 会自动开始中文翻译。
                 </p>
               </div>
               <button
@@ -3269,7 +3269,7 @@ export default function ShuyiApp() {
                   {uploading ? "正在上传…" : "拖拽文件到这里，或点击选择文件"}
                 </p>
                 <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
-                  支持文本、Markdown、JSON、CSV、EPUB、PDF、MOBI、DOCX、图片等格式，单文件上限 50 MB
+                  支持文本、Markdown、JSON、CSV、EPUB、PDF、MOBI、AZW3、DOCX、图片等格式，单文件上限 50 MB
                 </p>
               </div>
               <HaloButton

@@ -19,7 +19,7 @@ export const POST: APIRoute = async ({ request }) => {
     }
     if (!isTranslatableExtension(upload.extension)) {
       return Response.json(
-        { ok: false, error: "Only EPUB, PDF and MOBI books can be translated right now" },
+        { ok: false, error: "Only EPUB, PDF, MOBI and AZW3 books can be translated right now" },
         { status: 400 },
       );
     }

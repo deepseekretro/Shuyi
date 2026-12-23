@@ -1,13 +1,13 @@
 # 书译 Shuyi
 
-Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI，由大模型通过 MCP 翻译为中文，并在线浏览译文与插图。
+Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3，由大模型通过 MCP 翻译为中文，并在线浏览译文与插图。
 
 ## 功能
 
 - 文件上传（`uploads/`）与 MCP 工具接口，供外部 LLM 主动读取分析
 - EPUB / PDF / MOBI（含 KF8 / AZW3）整本中文翻译（`translations/`）与虚拟目录浏览（`/library`）
 - PDF 版式保留翻译：复制原始 PDF 的每一页（图片、图表、分页、双栏排版保持不动），用采样背景色覆盖原文区域并在原位置绘制中文译文，输出 `translations/<bookId>/translated.pdf`；原始 PDF 保持不变，通过独立接口提供原文 / 译文两个版本
-- 上传 EPUB / PDF / MOBI 后自动启动翻译流程，由大模型通过 MCP 读取原文并写回译文；配置 `LIBREGET_NOTIFY_WEBHOOK` 时可选发送 `book.translate_requested` Webhook，未配置则完全由 MCP 驱动
+- 上传 EPUB / PDF / MOBI / AZW3 后自动启动翻译流程，由大模型通过 MCP 读取原文并写回译文；配置 `LIBREGET_NOTIFY_WEBHOOK` 时可选发送 `book.translate_requested` Webhook，未配置则完全由 MCP 驱动
 - 前端「译书」标签页采用类似 Tiny Tiny RSS 的三栏布局：
   - 左栏：书库分类（「上传的书籍」/「翻译过的书籍」）与数量、刷新、复制 `/library` 路径
   - 中栏：当前分类下的书籍列表（封面、标题、作者、翻译状态与进度），点击书籍展开 / 折叠章节目录，点击章节在右栏阅读

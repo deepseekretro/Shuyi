@@ -2831,7 +2831,7 @@ export async function translateBook(
     }
 
     if (!isTranslatableExtension(upload.extension)) {
-      throw new Error("Only EPUB, PDF and MOBI books can be translated right now");
+      throw new Error("Only EPUB, PDF, MOBI and AZW3 books can be translated right now");
     }
 
     const extension = upload.extension.toLowerCase();
