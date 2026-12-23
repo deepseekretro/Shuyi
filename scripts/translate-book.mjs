@@ -23,13 +23,9 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 const BASE_URL = (process.env.LIBREGET_API_BASE || "http://127.0.0.1:4321").replace(/\/+$/, "");
 const MCP_URL = `${BASE_URL}/api/mcp`;
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const TRANSLATIONS_DIR =
-  process.env.LIBREGET_TRANSLATIONS_DIR || path.resolve(SCRIPT_DIR, "..", "translations");
 
 /* ----------------------------- MCP client ----------------------------- */
 
@@ -80,15 +76,6 @@ async function getJob(bookId) {
   const text = await callTool("get_translation_job", { bookId });
   const data = parseJsonText(text);
   if (!data) throw new Error(`Unexpected get_translation_job response: ${text.slice(0, 300)}`);
-  return data;
-}
-
-async function readVfs(pathName, maxChars = 200000) {
-  const text = await callTool("read_virtual_file", { path: pathName, max_chars: maxChars });
-  const data = parseJsonText(text);
-  if (!data || typeof data.content !== "string") {
-    throw new Error(`Unexpected read_virtual_file response for ${pathName}`);
-  }
   return data;
 }
 
@@ -150,18 +137,6 @@ function parseBlocks(markdown) {
   return blocks;
 }
 
-function imageRefs(markdown) {
-  const refs = [];
-  for (const match of String(markdown || "").matchAll(/!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
-    refs.push(match[1]);
-  }
-  return refs;
-}
-
-function imageKey(ref) {
-  return String(ref).split(/[?#]/)[0].split("/").pop() || String(ref);
-}
-
 function firstHeading(markdown) {
   const match = /^#\s+(.+)$/m.exec(String(markdown || ""));
   return match ? match[1].trim() : "";
@@ -186,41 +161,6 @@ function parseOptions(argv) {
     }
   }
   return { positional, options };
-}
-
-async function readLocalBookFile(bookId, relativePath) {
-  try {
-    return await fs.readFile(path.join(TRANSLATIONS_DIR, bookId, relativePath), "utf8");
-  } catch {
-    return null;
-  }
-}
-
-async function readChapterText(bookId, chapter) {
-  const local = await readLocalBookFile(bookId, `chapters/${chapter.id}.md`);
-  if (local !== null) return { content: local, truncated: false, source: "local" };
-  const data = await readVfs(`/library/${bookId}/chapters/${chapter.id}.md`, 200000);
-  return { content: data.content, truncated: Boolean(data.truncated), source: "mcp" };
-}
-
-async function readSourceText(bookId, chapter) {
-  const sourceFile = chapter.sourceFile || `source/${chapter.id}.md`;
-  const local = await readLocalBookFile(bookId, sourceFile);
-  if (local !== null) return { content: local, truncated: false, source: "local" };
-  const data = await readVfs(`/library/${bookId}/source/${chapter.id}.md`, 200000);
-  return { content: data.content, truncated: Boolean(data.truncated), source: "mcp" };
-}
-
-async function readLayout(bookId) {
-  const local = await readLocalBookFile(bookId, "layout.json");
-  if (local !== null) {
-    try {
-      return JSON.parse(local);
-    } catch {
-      return null;
-    }
-  }
-  return null;
 }
 
 function sleep(ms) {
@@ -250,32 +190,6 @@ async function saveWithRetry(bookId, chapter, title, content, retries = 3) {
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
-}
-
-function splitParts(chapters, partsCount) {
-  const total = chapters.reduce((sum, item) => sum + item.chars, 0);
-  const target = total / Math.max(1, partsCount);
-  const parts = [];
-  let current = [];
-  let currentChars = 0;
-  for (let i = 0; i < chapters.length; i += 1) {
-    const remainingChapters = chapters.length - i;
-    const remainingParts = partsCount - parts.length;
-    if (
-      current.length > 0 &&
-      currentChars >= target &&
-      remainingParts > 1 &&
-      remainingChapters >= remainingParts
-    ) {
-      parts.push(current);
-      current = [];
-      currentChars = 0;
-    }
-    current.push(chapters[i]);
-    currentChars += chapters[i].chars;
-  }
-  if (current.length > 0) parts.push(current);
-  return parts;
 }
 
 function summarizeJob(job) {
@@ -322,70 +236,15 @@ async function cmdJob(bookId) {
 }
 
 async function cmdPlan(bookId, options) {
-  const job = await getJob(bookId);
-  const book = job.book ?? {};
-  const pending = job.pendingChapters ?? [];
-  const tocByIndex = new Map((job.toc ?? []).map((entry) => [entry.index, entry]));
-  const items = [];
-  for (const index of pending) {
-    const entry = tocByIndex.get(index);
-    if (!entry) continue;
-    const source = await readSourceText(bookId, entry);
-    const blocks = parseBlocks(source.content).length;
-    const images = imageRefs(source.content).length;
-    items.push({
-      index: entry.index,
-      id: entry.id,
-      title: entry.title,
-      sourceTitle: entry.sourceTitle,
-      sourcePath: entry.sourcePath,
-      chars: source.content.length,
-      blocks,
-      images,
-      ...(source.truncated ? { truncated: true } : {}),
-    });
-  }
-  const totalChars = items.reduce((sum, item) => sum + item.chars, 0);
+  const args = { bookId };
   const requestedParts = Number(options.parts);
-  const partsCount = Number.isFinite(requestedParts) && requestedParts > 0
-    ? Math.min(items.length || 1, Math.floor(requestedParts))
-    : Math.min(items.length || 1, Math.max(1, Math.ceil(totalChars / 60000)));
-  const parts = splitParts(items, partsCount).map((list, i) => ({
-    part: i + 1,
-    from: list[0].index,
-    to: list[list.length - 1].index,
-    chapters: list.length,
-    chars: list.reduce((sum, item) => sum + item.chars, 0),
-    items: list,
-  }));
-  const output = {
-    ok: true,
-    bookId,
-    title: book.title,
-    titleZh: book.titleZh,
-    authorZh: book.authorZh,
-    sourceType: book.sourceType ?? "epub",
-    status: book.status,
-    progress: book.progress,
-    translatedDocuments: book.translatedDocuments,
-    totalDocuments: book.totalDocuments,
-    pendingChapters: pending,
-    pendingImages: job.pendingImages ?? [],
-    tocTranslationRequired: job.tocTranslationRequired,
-    ...(book.sourceType === "pdf"
-      ? {
-          pdf: {
-            layout: job.pdf?.layout ?? false,
-            pageCount: job.pdf?.pageCount,
-            translatedPdfFile: job.pdf?.translatedPdfFile,
-            buildError: job.pdf?.buildError,
-          },
-        }
-      : {}),
-    parts,
-    ...(options.prompt ? { prompt: job.prompt, instructions: job.instructions } : {}),
-  };
-  console.log(JSON.stringify(output, null, 2));
+  if (Number.isFinite(requestedParts) && requestedParts > 0) {
+    args.parts = Math.floor(requestedParts);
+  }
+  if (options.prompt) args.prompt = true;
+  const text = await callTool("plan_translation", args);
+  const data = parseJsonText(text);
+  console.log(data ? JSON.stringify(data, null, 2) : text);
 }
 
 async function cmdSave(bookId, chapter, title, file, options) {
@@ -462,7 +321,12 @@ async function cmdBatchSave(bookId, dir, options) {
   const retries = Number(options.retries) > 0 ? Math.floor(Number(options.retries)) : 3;
   const concurrency = Number(options.concurrency) > 0 ? Math.floor(Number(options.concurrency)) : 2;
   const isPdf = job.book?.sourceType === "pdf";
-  const layout = isPdf ? await readLayout(bookId) : null;
+  let pdfBlockCounts = null;
+  if (isPdf) {
+    const text = await callTool("get_pdf_chapter_blocks", { bookId });
+    const data = parseJsonText(text);
+    if (data?.chapters) pdfBlockCounts = data.chapters;
+  }
   const allowBlockMismatch = options["allow-block-mismatch"] === true;
 
   const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -500,8 +364,8 @@ async function cmdBatchSave(bookId, dir, options) {
       try {
         const content = await fs.readFile(item.file, "utf8");
         if (!content.trim()) throw new Error("translation file is empty");
-        if (isPdf && layout && !allowBlockMismatch) {
-          const expected = layout.chapters?.[entry.id]?.length ?? 0;
+        if (isPdf && pdfBlockCounts && !allowBlockMismatch) {
+          const expected = pdfBlockCounts[entry.id]?.blocks ?? 0;
           const actual = parseBlocks(content).length;
           if (expected > 0 && actual !== expected) {
             throw new Error(
@@ -583,149 +447,12 @@ async function cmdRebuild(bookId) {
 }
 
 async function cmdVerify(bookId) {
-  const job = await getJob(bookId);
-  const book = job.book ?? {};
-  const issues = [];
-  const warnings = [];
-  const pendingChapters = job.pendingChapters ?? [];
-  const pendingImages = job.pendingImages ?? [];
-  const toc = job.toc ?? [];
-  const nonChineseTitles = [];
-  const blockMismatches = [];
-  const missingImagePlaceholders = [];
-  const imageOrderMismatches = [];
-
-  if (book.status !== "done") {
-    issues.push(`book.status is ${book.status ?? "unknown"} (expected done)`);
+  const text = await callTool("verify_translation", { bookId }, 300000);
+  const output = parseJsonText(text);
+  if (!output) {
+    console.log(text);
+    return;
   }
-  if (pendingChapters.length > 0) {
-    issues.push(`pendingChapters: ${pendingChapters.length} (${pendingChapters.slice(0, 10).join(", ")}${pendingChapters.length > 10 ? ", …" : ""})`);
-  }
-  if (job.tocTranslationRequired) {
-    issues.push("tocTranslationRequired is true");
-  }
-  if (!job.titleZhTranslated) {
-    issues.push("titleZh is not translated to Chinese");
-  }
-  if (!job.authorZhTranslated) {
-    issues.push("authorZh is not translated to Chinese");
-  }
-  if (pendingImages.length > 0) {
-    issues.push(`pendingImages: ${pendingImages.length} (${pendingImages.slice(0, 10).join(", ")}${pendingImages.length > 10 ? ", …" : ""})`);
-  }
-
-  const isPdf = book.sourceType === "pdf";
-  const layout = isPdf ? await readLayout(bookId) : null;
-  if (isPdf && !layout) {
-    warnings.push("layout.json not found locally; skipped PDF block-count verification");
-  }
-
-  let checkedChapters = 0;
-  for (const entry of toc) {
-    if (!hasChinese(entry.title)) {
-      nonChineseTitles.push({ chapter: entry.index, title: entry.title });
-    }
-    if (entry.status !== "done") continue;
-    checkedChapters += 1;
-    const chapter = await readChapterText(bookId, entry);
-    if (chapter.truncated) {
-      warnings.push(`chapter ${entry.index} content truncated while reading via MCP`);
-    }
-    if (isPdf && layout) {
-      const expected = layout.chapters?.[entry.id]?.length ?? 0;
-      const actual = parseBlocks(chapter.content).length;
-      if (actual !== expected) {
-        blockMismatches.push({ chapter: entry.index, blocks: actual, expected });
-      }
-    }
-    const source = await readSourceText(bookId, entry);
-    if (source.truncated) {
-      warnings.push(`source ${entry.index} truncated while reading via MCP; image placeholder check may be partial`);
-    }
-    const sourceRefs = imageRefs(source.content);
-    if (sourceRefs.length > 0) {
-      const chapterRefs = imageRefs(chapter.content);
-      const chapterKeys = new Set(chapterRefs.map(imageKey));
-      const missing = sourceRefs.filter((ref) => !chapterKeys.has(imageKey(ref)));
-      if (missing.length > 0) {
-        missingImagePlaceholders.push({ chapter: entry.index, missing });
-      }
-      const sourceKeys = sourceRefs.map(imageKey);
-      const chapterOrder = chapterRefs.map(imageKey).filter((key) => sourceKeys.includes(key));
-      const expectedOrder = sourceKeys.filter((key) => chapterKeys.has(key));
-      if (
-        missing.length === 0 &&
-        chapterOrder.length === expectedOrder.length &&
-        chapterOrder.some((key, i) => key !== expectedOrder[i])
-      ) {
-        imageOrderMismatches.push({ chapter: entry.index });
-      }
-    }
-  }
-
-  if (nonChineseTitles.length > 0) {
-    issues.push(`nonChineseTitles: ${nonChineseTitles.map((item) => `${item.chapter}:${item.title}`).join(", ")}`);
-  }
-  if (blockMismatches.length > 0) {
-    issues.push(`PDF block mismatches: ${blockMismatches.length} chapter(s)`);
-  }
-  if (missingImagePlaceholders.length > 0) {
-    issues.push(`missing image placeholders: ${missingImagePlaceholders.length} chapter(s)`);
-  }
-  if (imageOrderMismatches.length > 0) {
-    warnings.push(`image placeholder order differs in ${imageOrderMismatches.length} chapter(s)`);
-  }
-
-  if (isPdf) {
-    if (!job.pdf?.translatedPdfFile) {
-      issues.push("translatedPdfFile is missing");
-    }
-    if (job.pdf?.buildError) {
-      issues.push(`pdfBuildError: ${job.pdf.buildError}`);
-    }
-    const localPdf = path.join(TRANSLATIONS_DIR, bookId, "translated.pdf");
-    try {
-      const stat = await fs.stat(localPdf);
-      if (stat.size === 0) issues.push("translated.pdf is empty");
-    } catch {
-      warnings.push("translated.pdf not found locally (may be running against a remote server)");
-    }
-  }
-
-  const localReadme = await readLocalBookFile(bookId, "README.md");
-  const localToc = await readLocalBookFile(bookId, "toc.md");
-  if (localReadme === null || localToc === null) {
-    warnings.push("README.md or toc.md not found locally");
-  }
-
-  const output = {
-    ok: issues.length === 0,
-    bookId,
-    titleZh: book.titleZh,
-    authorZh: book.authorZh,
-    sourceType: book.sourceType ?? "epub",
-    status: book.status,
-    progress: book.progress,
-    translatedDocuments: book.translatedDocuments,
-    totalDocuments: book.totalDocuments,
-    pendingChapters,
-    pendingImages,
-    tocTranslationRequired: job.tocTranslationRequired,
-    ...(isPdf
-      ? {
-          translatedPdfFile: job.pdf?.translatedPdfFile,
-          pdfBuildError: job.pdf?.buildError,
-          pageCount: job.pdf?.pageCount,
-        }
-      : {}),
-    checkedChapters,
-    nonChineseTitles,
-    blockMismatches,
-    missingImagePlaceholders,
-    imageOrderMismatches,
-    issues,
-    warnings,
-  };
   console.log(JSON.stringify(output, null, 2));
   if (!output.ok) process.exitCode = 1;
 }

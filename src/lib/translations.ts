@@ -1637,11 +1637,16 @@ function translationRequestPayload(
 
 /**
  * Whether batch webhook notifications should be sent automatically.
- * When `LIBREGET_WEBHOOK_BATCHES=false`, batches are not pushed via webhook;
- * a model reads the job/source and saves chapters over MCP directly.
+ * Webhook dispatch is opt-in: it only runs when a webhook is configured
+ * (`LIBREGET_NOTIFY_WEBHOOK`) and not disabled with
+ * `LIBREGET_WEBHOOK_BATCHES=false`. Without a webhook, translation is driven
+ * directly over MCP (a model reads the job/source and saves chapters).
  */
 function autoDispatchBatches(): boolean {
-  return process.env.LIBREGET_WEBHOOK_BATCHES?.trim().toLowerCase() !== "false";
+  const flag = process.env.LIBREGET_WEBHOOK_BATCHES?.trim().toLowerCase();
+  if (flag === "false") return false;
+  if (flag === "true") return true;
+  return isWebhookConfigured();
 }
 
 async function notifyTranslationBatch(
@@ -1942,6 +1947,316 @@ export async function getTranslationJob(bookId: string): Promise<{
     instructions:
       "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations containing foreign text, feed each image directly to a multimodal model with get_book_image (do not use OCR tools), translate the text to Simplified Chinese, rebuild the image preserving layout and style, and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with save_book_image and mark_skipped: true. For PDF books, keep the original paragraph/heading count and order in each chapter so translations map back onto layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from pdf.pages or /library/<bookId>/layout.json.",
     prompt: buildTranslationPrompt(book, images.length, pendingImages.length),
+  };
+}
+
+function splitPlanParts<T extends { chars: number }>(
+  chapters: T[],
+  partsCount: number,
+): T[][] {
+  const total = chapters.reduce((sum, item) => sum + item.chars, 0);
+  const target = total / Math.max(1, partsCount);
+  const parts: T[][] = [];
+  let current: T[] = [];
+  let currentChars = 0;
+  for (let i = 0; i < chapters.length; i += 1) {
+    const remainingChapters = chapters.length - i;
+    const remainingParts = partsCount - parts.length;
+    if (
+      current.length > 0 &&
+      currentChars >= target &&
+      remainingParts > 1 &&
+      remainingChapters >= remainingParts
+    ) {
+      parts.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(chapters[i]);
+    currentChars += chapters[i].chars;
+  }
+  if (current.length > 0) parts.push(current);
+  return parts;
+}
+
+async function readBookFileText(bookId: string, relativePath: string): Promise<string | null> {
+  try {
+    return await fs.readFile(path.join(bookDir(bookId), relativePath), "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Server-side translation plan: pending chapters with character/block/image
+ * counts and suggested parallel parts. Works fully over MCP for remote servers.
+ */
+export async function planBookTranslation(
+  bookIdInput: string,
+  options: { parts?: number; prompt?: boolean } = {},
+) {
+  const bookId = validateBookId(String(bookIdInput || "").trim());
+  const job = await getTranslationJob(bookId);
+  const book = job.book;
+  const pending = job.pendingChapters ?? [];
+  const tocByIndex = new Map((job.toc ?? []).map((entry) => [entry.index, entry]));
+  const chaptersById = new Map((book.chapters ?? []).map((chapter) => [chapter.id, chapter]));
+  const items = [];
+  for (const index of pending) {
+    const entry = tocByIndex.get(index);
+    if (!entry) continue;
+    const chapter = chaptersById.get(entry.id);
+    const sourceFile = chapter?.sourceFile || `source/${entry.id}.md`;
+    const content = (await readBookFileText(bookId, sourceFile)) ?? "";
+    items.push({
+      index: entry.index,
+      id: entry.id,
+      title: entry.title,
+      sourceTitle: entry.sourceTitle,
+      sourcePath: entry.sourcePath,
+      chars: content.length,
+      blocks: parseTranslatedMarkdownBlocks(content).length,
+      images: imageRefsInMarkdown(content).length,
+    });
+  }
+  const totalChars = items.reduce((sum, item) => sum + item.chars, 0);
+  const requestedParts = Number(options.parts);
+  const partsCount =
+    Number.isFinite(requestedParts) && requestedParts > 0
+      ? Math.min(items.length || 1, Math.floor(requestedParts))
+      : Math.min(items.length || 1, Math.max(1, Math.ceil(totalChars / 60000)));
+  const parts = splitPlanParts(items, partsCount).map((list, i) => ({
+    part: i + 1,
+    from: list[0].index,
+    to: list[list.length - 1].index,
+    chapters: list.length,
+    chars: list.reduce((sum, item) => sum + item.chars, 0),
+    items: list,
+  }));
+  return {
+    ok: true,
+    bookId,
+    title: book.title,
+    titleZh: book.titleZh,
+    authorZh: book.authorZh,
+    sourceType: book.sourceType ?? "epub",
+    status: book.status,
+    progress: book.progress,
+    translatedDocuments: book.translatedDocuments,
+    totalDocuments: book.totalDocuments,
+    pendingChapters: pending,
+    pendingImages: job.pendingImages ?? [],
+    tocTranslationRequired: job.tocTranslationRequired,
+    ...(book.sourceType === "pdf"
+      ? {
+          pdf: {
+            layout: job.pdf?.layout ?? false,
+            pageCount: job.pdf?.pageCount,
+            translatedPdfFile: job.pdf?.translatedPdfFile,
+            buildError: job.pdf?.buildError,
+          },
+        }
+      : {}),
+    parts,
+    ...(options.prompt ? { prompt: job.prompt, instructions: job.instructions } : {}),
+  };
+}
+
+/**
+ * Server-side end-to-end verification of a translated book. Reads chapters,
+ * source files, layout.json, README.md, toc.md and translated.pdf on the
+ * server so it works identically over remote MCP.
+ */
+export async function verifyBookTranslation(bookIdInput: string) {
+  const bookId = validateBookId(String(bookIdInput || "").trim());
+  const job = await getTranslationJob(bookId);
+  const book = job.book;
+  const issues: string[] = [];
+  const warnings: string[] = [];
+  const pendingChapters = job.pendingChapters ?? [];
+  const pendingImages = job.pendingImages ?? [];
+  const toc = job.toc ?? [];
+  const nonChineseTitles: Array<{ chapter: number; title: string }> = [];
+  const blockMismatches: Array<{ chapter: number; blocks: number; expected: number }> = [];
+  const missingImagePlaceholders: Array<{ chapter: number; missing: string[] }> = [];
+  const imageOrderMismatches: Array<{ chapter: number }> = [];
+
+  if (book.status !== "done") {
+    issues.push(`book.status is ${book.status ?? "unknown"} (expected done)`);
+  }
+  if (pendingChapters.length > 0) {
+    issues.push(
+      `pendingChapters: ${pendingChapters.length} (${pendingChapters.slice(0, 10).join(", ")}${pendingChapters.length > 10 ? ", …" : ""})`,
+    );
+  }
+  if (job.tocTranslationRequired) {
+    issues.push("tocTranslationRequired is true");
+  }
+  if (!job.titleZhTranslated) {
+    issues.push("titleZh is not translated to Chinese");
+  }
+  if (!job.authorZhTranslated) {
+    issues.push("authorZh is not translated to Chinese");
+  }
+  if (pendingImages.length > 0) {
+    issues.push(
+      `pendingImages: ${pendingImages.length} (${pendingImages.slice(0, 10).join(", ")}${pendingImages.length > 10 ? ", …" : ""})`,
+    );
+  }
+
+  const isPdf = book.sourceType === "pdf";
+  const layout = isPdf ? await readPdfLayout(bookId) : null;
+  if (isPdf && !layout) {
+    warnings.push("layout.json not found; skipped PDF block-count verification");
+  }
+
+  const chaptersById = new Map((book.chapters ?? []).map((chapter) => [chapter.id, chapter]));
+  let checkedChapters = 0;
+  for (const entry of toc) {
+    if (!hasChinese(entry.title)) {
+      nonChineseTitles.push({ chapter: entry.index, title: entry.title });
+    }
+    if (entry.status !== "done") continue;
+    checkedChapters += 1;
+    const chapter = chaptersById.get(entry.id);
+    const chapterText = await readBookFileText(bookId, chapter?.file || `chapters/${entry.id}.md`);
+    if (chapterText === null) {
+      issues.push(`chapter ${entry.index} file is missing`);
+      continue;
+    }
+    if (isPdf && layout) {
+      const expected = layout.chapters?.[entry.id]?.length ?? 0;
+      const actual = parseTranslatedMarkdownBlocks(chapterText).length;
+      if (actual !== expected) {
+        blockMismatches.push({ chapter: entry.index, blocks: actual, expected });
+      }
+    }
+    const sourceFile = chapter?.sourceFile || `source/${entry.id}.md`;
+    const sourceText = await readBookFileText(bookId, sourceFile);
+    if (sourceText === null) {
+      warnings.push(`source ${entry.index} file is missing; image placeholder check skipped`);
+      continue;
+    }
+    const sourceRefs = imageRefsInMarkdown(sourceText);
+    if (sourceRefs.length > 0) {
+      const chapterRefs = imageRefsInMarkdown(chapterText);
+      const chapterKeys = new Set(chapterRefs.map(imageRefKey));
+      const missing = sourceRefs.filter((ref) => !chapterKeys.has(imageRefKey(ref)));
+      if (missing.length > 0) {
+        missingImagePlaceholders.push({ chapter: entry.index, missing });
+      }
+      const sourceKeys = sourceRefs.map(imageRefKey);
+      const chapterOrder = chapterRefs
+        .map(imageRefKey)
+        .filter((key) => sourceKeys.includes(key));
+      const expectedOrder = sourceKeys.filter((key) => chapterKeys.has(key));
+      if (
+        missing.length === 0 &&
+        chapterOrder.length === expectedOrder.length &&
+        chapterOrder.some((key, i) => key !== expectedOrder[i])
+      ) {
+        imageOrderMismatches.push({ chapter: entry.index });
+      }
+    }
+  }
+
+  if (nonChineseTitles.length > 0) {
+    issues.push(
+      `nonChineseTitles: ${nonChineseTitles.map((item) => `${item.chapter}:${item.title}`).join(", ")}`,
+    );
+  }
+  if (blockMismatches.length > 0) {
+    issues.push(`PDF block mismatches: ${blockMismatches.length} chapter(s)`);
+  }
+  if (missingImagePlaceholders.length > 0) {
+    issues.push(`missing image placeholders: ${missingImagePlaceholders.length} chapter(s)`);
+  }
+  if (imageOrderMismatches.length > 0) {
+    warnings.push(
+      `image placeholder order differs in ${imageOrderMismatches.length} chapter(s)`,
+    );
+  }
+
+  if (isPdf) {
+    if (!job.pdf?.translatedPdfFile) {
+      issues.push("translatedPdfFile is missing");
+    }
+    if (job.pdf?.buildError) {
+      issues.push(`pdfBuildError: ${job.pdf.buildError}`);
+    }
+    const stat = await fs.stat(translatedPdfPath(bookId)).catch(() => null);
+    if (!stat) {
+      issues.push("translated.pdf is missing");
+    } else if (stat.size === 0) {
+      issues.push("translated.pdf is empty");
+    }
+  }
+
+  const readme = await readBookFileText(bookId, "README.md");
+  const tocFile = await readBookFileText(bookId, "toc.md");
+  if (readme === null || tocFile === null) {
+    warnings.push("README.md or toc.md not found");
+  }
+
+  return {
+    ok: issues.length === 0,
+    bookId,
+    titleZh: book.titleZh,
+    authorZh: book.authorZh,
+    sourceType: book.sourceType ?? "epub",
+    status: book.status,
+    progress: book.progress,
+    translatedDocuments: book.translatedDocuments,
+    totalDocuments: book.totalDocuments,
+    pendingChapters,
+    pendingImages,
+    tocTranslationRequired: job.tocTranslationRequired,
+    ...(isPdf
+      ? {
+          translatedPdfFile: job.pdf?.translatedPdfFile,
+          pdfBuildError: job.pdf?.buildError,
+          pageCount: job.pdf?.pageCount,
+        }
+      : {}),
+    checkedChapters,
+    nonChineseTitles,
+    blockMismatches,
+    missingImagePlaceholders,
+    imageOrderMismatches,
+    issues,
+    warnings,
+  };
+}
+
+/**
+ * Per-chapter PDF layout block counts (and optionally block ids) so remote
+ * batch-save can validate paragraph counts without reading layout.json locally.
+ */
+export async function getPdfChapterBlocks(
+  bookIdInput: string,
+  options: { includeBlockIds?: boolean } = {},
+) {
+  const bookId = validateBookId(String(bookIdInput || "").trim());
+  const book = await readBookRecord(bookId);
+  if (!book) throw new Error("Book not found");
+  if (book.sourceType !== "pdf") throw new Error("Book is not a PDF book");
+  const layout = await readPdfLayout(bookId);
+  if (!layout) throw new Error("缺少 PDF 版式数据（layout.json）");
+  const chapters: Record<string, { blocks: number; blockIds?: string[] }> = {};
+  for (const chapter of book.chapters) {
+    const entries = layout.chapters?.[chapter.id] ?? [];
+    chapters[chapter.id] = {
+      blocks: entries.length,
+      ...(options.includeBlockIds
+        ? { blockIds: entries.map((entry) => entry.blockId) }
+        : {}),
+    };
+  }
+  return {
+    ok: true,
+    bookId,
+    pageCount: layout.pageCount,
+    chapters,
   };
 }
 

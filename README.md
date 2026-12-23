@@ -7,7 +7,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI，由�
 - 文件上传（`uploads/`）与 MCP 工具接口，供外部 LLM 主动读取分析
 - EPUB / PDF / MOBI（含 KF8 / AZW3）整本中文翻译（`translations/`）与虚拟目录浏览（`/library`）
 - PDF 版式保留翻译：复制原始 PDF 的每一页（图片、图表、分页、双栏排版保持不动），用采样背景色覆盖原文区域并在原位置绘制中文译文，输出 `translations/<bookId>/translated.pdf`；原始 PDF 保持不变，通过独立接口提供原文 / 译文两个版本
-- 上传 EPUB / PDF / MOBI 后自动启动翻译流程并发送 `book.translate_requested` Webhook，由大模型通过 MCP 读取原文并写回译文
+- 上传 EPUB / PDF / MOBI 后自动启动翻译流程，由大模型通过 MCP 读取原文并写回译文；配置 `LIBREGET_NOTIFY_WEBHOOK` 时可选发送 `book.translate_requested` Webhook，未配置则完全由 MCP 驱动
 - 前端「译书」标签页采用类似 Tiny Tiny RSS 的三栏布局：
   - 左栏：书库分类（「上传的书籍」/「翻译过的书籍」）与数量、刷新、复制 `/library` 路径
   - 中栏：当前分类下的书籍列表（封面、标题、作者、翻译状态与进度），点击书籍展开 / 折叠章节目录，点击章节在右栏阅读
@@ -24,7 +24,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI，由�
 ## 上传接口
 
 - `POST /api/upload`：`multipart/form-data`（字段 `file`），或 JSON `{ "filename": "a.md", "content": "..." }` / `{ "filename": "a.png", "content_base64": "..." }`
-  - 上传 `.epub` / `.pdf` / `.mobi` / `.azw3` 时自动启动翻译流程并通知 Webhook
+  - 上传 `.epub` / `.pdf` / `.mobi` / `.azw3` 时自动启动翻译流程（配置了 Webhook 时通知 Webhook，否则等待 MCP 驱动）
 - `GET /api/uploads`：列出上传文件
 - `GET /api/uploads/[id-or-storedName]`：读取 / 下载文件（`?download=1` 强制附件下载）
 - `DELETE /api/uploads/[id-or-storedName]`：删除上传文件
@@ -35,11 +35,11 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI，由�
 
 翻译由大模型驱动，不使用机器翻译接口：
 
-1. 上传 `.epub`、`.pdf` 或 `.mobi`（含 `.azw3`）后，包装器解析原文，按章节（PDF 按页 / 分块，MOBI 按 spine）拆分为 `translations/<uploadId>/source/NNNN.md`，写入 `book.json`，并发送 `book.translate_requested` Webhook（携带本批章节列表 `batchChapters`）。
+1. 上传 `.epub`、`.pdf` 或 `.mobi`（含 `.azw3`）后，包装器解析原文，按章节（PDF 按页 / 分块，MOBI 按 spine）拆分为 `translations/<uploadId>/source/NNNN.md`，写入 `book.json`；配置了 `LIBREGET_NOTIFY_WEBHOOK` 时发送 `book.translate_requested` Webhook（携带本批章节列表 `batchChapters`），未配置时书籍保持「等待大模型通过 MCP 翻译」，由 MCP 直接驱动。
 2. 上传（`POST /api/upload` 或 MCP `upload_file`）时会先同步完成预处理：解析 EPUB/PDF/MOBI、提取封面与全部插图、写出 `source/NNNN.md`、`book.json`、`toc.md`、`README.md`，完成后才返回；MCP `get_translation_job` 也会等待预处理结束。
 3. 大模型只需调用 `get_translation_job` 获取任务与 `prompt`（已包含整书翻译、图片占位保留、插图文字翻译重建、书名、作者名与目录标题翻译要求），通过 `read_virtual_file` 读取原文，翻译为简体中文后用 `save_translation_chapter` 写回 `chapters/NNNN.md`；保存时必须同时传入中文 `title`，并调用 `update_translation_titles` 更新中文书名 `titleZh`、中文作者名 `authorZh` 与全部章节标题，确保 `toc.md`、`README.md` 与界面书名、作者、目录均为中文。
 4. 插图处理：逐张调用 `get_book_image` 把图片直接交给多模态模型查看（不要使用 OCR 工具），将图中外文文字翻译为简体中文并重建图片，再调用 `save_book_image` 提交 `image_base64` 或 `svg`；没有外文文字或已是中文的图片传 `mark_skipped: true`。`get_translation_job` 返回 `pendingImages`，全部处理完后为空。
-5. 每保存一章更新进度；当前批次完成后自动发送下一批 `book.translate_requested`；全部完成后发送 `book.translated`。
+5. 每保存一章更新进度；配置了 Webhook 时，当前批次完成后发送下一批 `book.translate_requested`，全部完成后发送 `book.translated`；未配置 Webhook 时不会报错，全部由 MCP 驱动。
 
 PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppler）；扫描版 PDF 无可提取文本时会标记失败并发送 `book.failed`。MOBI / KF8 解析使用 `@lingo-reader/mobi-parser`，支持 MOBI6 与 KF8/AZW3，自动提取封面、插图与目录标题。
 
@@ -75,6 +75,9 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
   - `list_virtual_files`：列出 `/library` 虚拟目录中的译书、原文与章节
   - `read_virtual_file`：读取虚拟目录中的原文或译文文件（Markdown / JSON）；读取 `/library/<bookId>/images/<name>` 时直接返回 MCP image content 与插图翻译提示词
   - `get_translation_job`：`bookId`，返回 `ready`、`imageCount`、`imagesTranslated`、`imagesSkipped`、`pendingImages`、`imagePrompt`、可直接使用的翻译提示词 `prompt`（含整书翻译、图片占位保留 `![说明](../images/xxx.jpg)`、插图文字翻译重建、书名、作者名与目录翻译要求）、进度、待译章节、当前批次 `batch`、`batchChapters`、作者翻译状态 `authorZhTranslated`，以及目录标题 `toc` 与 `tocTranslationRequired`；PDF 书籍额外返回 `pdf`（`layout`、`pageCount`、`translatedPdfFile`、`buildError` 与按页分组的 `pages`：`blockId`、原文 `text`、是否已译 `translated`、`translation`）
+  - `plan_translation`：`bookId`、可选 `parts`、可选 `prompt`；服务端生成待译计划：待译章节、每章字数 / 块数 / 图片数、并行分段建议（默认按约 6 万字分段），远程 MCP 可直接调用
+  - `verify_translation`：`bookId`；服务端端到端验收：`status=done`、`pendingChapters`、`tocTranslationRequired`、书名 / 作者中文翻译、`pendingImages`、中文目录标题、PDF 块数（对照 `layout.json`）、图片占位缺失 / 顺序、`translated.pdf` 是否存在且非空、`README.md` / `toc.md`，返回 `{ ok, issues, warnings, ... }`，远程 MCP 可直接调用
+  - `get_pdf_chapter_blocks`：`bookId`、可选 `include_block_ids`；返回 PDF 每章对应的版式块数量（及可选 blockId 列表），供远程批量保存前校验段落数
   - `list_book_images`：`bookId`，列出插图文件名、URL、是否已翻译 / 跳过、`pendingImages` 与提示词
   - `get_book_image`：`bookId`、`name`，直接返回图片内容（MCP image content）和提示词，要求多模态模型查看图片、翻译外文文字并重建图片（不使用 OCR）
   - `save_book_image`：`bookId`、`name`，提交重建后的 `image_base64`（PNG/JPEG/WebP/GIF）或完整 `svg`（服务端用 Noto Sans SC 渲染）；`mark_skipped: true` 标记无需翻译的图片；原图备份到 `images/original/`
@@ -88,6 +91,9 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
 ```sh
 node scripts/shuyi-mcp.mjs upload /path/to/book.pdf
 node scripts/shuyi-mcp.mjs job <bookId>
+node scripts/shuyi-mcp.mjs plan <bookId> 6 --prompt
+node scripts/shuyi-mcp.mjs verify <bookId>
+node scripts/shuyi-mcp.mjs blocks <bookId>
 node scripts/shuyi-mcp.mjs read /library/<bookId>/source/0001.md
 node scripts/shuyi-mcp.mjs save <bookId> 1 "第一章 中文标题" /tmp/opencode/chapter-0001.md
 node scripts/shuyi-mcp.mjs save-pdf <bookId> /tmp/opencode/pdf-blocks.json [page]
@@ -101,7 +107,7 @@ node scripts/shuyi-mcp.mjs save-image <bookId> img-0002.jpg --skip
 
 ### 翻译编排脚本与标准 Runbook
 
-`scripts/translate-book.mjs` 把 MCP 翻译流程中机械的部分自动化（模型只需产出中文译文）：
+`scripts/translate-book.mjs` 把 MCP 翻译流程中机械的部分自动化（模型只需产出中文译文）。所有命令都只通过 MCP 与服务端交互，`plan` / `verify` / PDF 块数校验均在服务端完成，不读取本地 `translations/` 目录；设置 `LIBREGET_API_BASE=https://<your-domain>` 即可远程操作 VPS 上的服务：
 
 ```sh
 # 1. 查看任务进度 / 生成待译计划（自动按约 6 万字分段，并统计每章块数与图片数）
@@ -130,7 +136,7 @@ node scripts/translate-book.mjs images <bookId>
 2. `plan` 获取 `pendingChapters`、分段建议、每章块数与图片数；把 `prompt` 与分段结果交给模型/子 Agent 翻译，译文按 `NNNN.md` 写入临时目录。
 3. `batch-save` 批量写回（自动跳过已完成章节、失败重试、PDF 块数不一致时拒绝保存，可用 `--allow-block-mismatch` 覆盖）；长章可拆段后由主 Agent 拼接再保存。
 4. `titles` 写入 `titleZh`、`authorZh` 与全部中文目录标题；`images` / `image` / `save-image` 处理插图（多模态模型直接看图重建，不使用 OCR）。
-5. `verify` 检查 `status=done`、`pendingChapters`、`tocTranslationRequired`、`pendingImages`、中文标题、PDF 块数、图片占位、`translated.pdf` 与 `README.md`/`toc.md`，输出问题清单与警告；全部通过即完成。
+5. `verify` 调用服务端 MCP 工具 `verify_translation`，检查 `status=done`、`pendingChapters`、`tocTranslationRequired`、`pendingImages`、中文标题、PDF 块数、图片占位、`translated.pdf` 与 `README.md`/`toc.md`，输出问题清单与警告；全部通过即完成。
 
 MCP 客户端配置示例（Streamable HTTP）：
 
@@ -145,22 +151,22 @@ MCP 客户端配置示例（Streamable HTTP）：
 }
 ```
 
-## Webhook 通知
+## Webhook 通知（可选）
 
-翻译流程事件会向 `LIBREGET_NOTIFY_WEBHOOK` 发送 POST JSON，并附带 `x-signature: sha256=<HMAC-SHA256 hex>` 签名头（使用 `LIBREGET_WEBHOOK_SECRET` 对原始请求体签名）：
+Webhook 为可选项：不配置 `LIBREGET_NOTIFY_WEBHOOK` 时不会发送任何通知，也不会因为没有 Webhook 报错，翻译完全由大模型通过 MCP 驱动。配置后，翻译流程事件会向 `LIBREGET_NOTIFY_WEBHOOK` 发送 POST JSON，并附带 `x-signature: sha256=<HMAC-SHA256 hex>` 签名头（使用 `LIBREGET_WEBHOOK_SECRET` 对原始请求体签名）：
 
 - `book.translate_requested`：`bookId`、`uploadId`、`title`、`sourceType`、`totalChapters`、`translatedChapters`、`pendingCount`、`batch`、`batchChapters`（`index`、`id`、`title`、`sourcePath`）、`sourceDir`、`tocPath`、`mcpEndpoint`
 - `book.translated`：`bookId`、`uploadId`、`title`、`titleZh`、`author`、`authorZh`、`sourceType`、`chapters`、`charCount`、`libraryPath`、`tocPath`、`mcpEndpoint`、`translationMode`；PDF 书籍附带 `translatedPdfPath`
 - `book.failed`：`bookId`、`uploadId`、`title`、`sourceType`、`error`
 
-当前配置在 `.env` 中（已 gitignore）：
+如需启用，在 `.env` 中配置（已 gitignore）：
 
 ```sh
 LIBREGET_NOTIFY_WEBHOOK=https://<daex-webhook-url>
 LIBREGET_WEBHOOK_SECRET=<signing-secret>
 ```
 
-启动时加载：`node --env-file=.env dist/server/entry.mjs`。通知失败时书籍会标记为 `error` 并提示重试（可在前端或 `POST /api/books/translate` 重试）。
+启动时加载：`node --env-file=.env dist/server/entry.mjs`（没有 `.env` 时可直接 `node dist/server/entry.mjs`）。启用 Webhook 后通知失败时书籍会标记为 `error` 并提示重试（可在前端或 `POST /api/books/translate` 重试）；也可用 `LIBREGET_WEBHOOK_BATCHES=false` 显式关闭批次通知。
 
 ## 开发
 

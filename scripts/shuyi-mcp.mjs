@@ -17,6 +17,9 @@
  *     JSON payload: [{ "blockId": "p1-b0", "text": "中文译文" }] or { "p1-b0": "中文译文" }
  *     or { "page"?: 1, "rebuild"?: true, "blocks": [...] | { ... } }
  *   node scripts/shuyi-mcp.mjs rebuild <bookId>
+ *   node scripts/shuyi-mcp.mjs plan <bookId> [parts] [--prompt]
+ *   node scripts/shuyi-mcp.mjs verify <bookId>
+ *   node scripts/shuyi-mcp.mjs blocks <bookId> [--ids]
  */
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -77,7 +80,7 @@ async function main() {
   const [command, ...rest] = process.argv.slice(2);
   if (!command) {
     console.error(
-      "Usage: node scripts/shuyi-mcp.mjs <upload|job|read|list|save|save-pdf|rebuild|titles|images|image|save-image|tools> [args...]",
+      "Usage: node scripts/shuyi-mcp.mjs <upload|job|plan|verify|blocks|read|list|save|save-pdf|rebuild|titles|images|image|save-image|tools> [args...]",
     );
     process.exit(2);
   }
@@ -191,6 +194,39 @@ async function main() {
       prompt: data.prompt,
     };
     console.log(JSON.stringify(output, null, 2));
+    return;
+  }
+
+  if (command === "plan") {
+    const bookId = rest[0];
+    if (!bookId) throw new Error("Usage: plan <bookId> [parts] [--prompt]");
+    const args = { bookId };
+    for (const arg of rest.slice(1)) {
+      if (arg === "--prompt") args.prompt = true;
+      else if (Number.isFinite(Number(arg)) && Number(arg) > 0) args.parts = Math.floor(Number(arg));
+    }
+    const text = await callTool("plan_translation", args);
+    console.log(text);
+    return;
+  }
+
+  if (command === "verify") {
+    const bookId = rest[0];
+    if (!bookId) throw new Error("Usage: verify <bookId>");
+    const text = await callTool("verify_translation", { bookId }, 300000);
+    console.log(text);
+    const data = parseJsonText(text);
+    if (data && data.ok === false) process.exitCode = 1;
+    return;
+  }
+
+  if (command === "blocks") {
+    const bookId = rest[0];
+    if (!bookId) throw new Error("Usage: blocks <bookId> [--ids]");
+    const args = { bookId };
+    if (rest.includes("--ids")) args.include_block_ids = true;
+    const text = await callTool("get_pdf_chapter_blocks", args);
+    console.log(text);
     return;
   }
 

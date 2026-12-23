@@ -14,9 +14,11 @@ import {
 import {
   deleteBook,
   getBookImage,
+  getPdfChapterBlocks,
   getTranslationJob,
   listBookImages,
   listVfs,
+  planBookTranslation,
   readVfsFile,
   rebuildBookTranslatedPdf,
   saveBookImage,
@@ -24,6 +26,7 @@ import {
   saveTranslationChapter,
   translateBook,
   updateBookTitles,
+  verifyBookTranslation,
 } from "@/lib/translations";
 
 export const prerender = false;
@@ -158,6 +161,63 @@ const TOOLS = [
         bookId: {
           type: "string",
           description: "Book id (upload id), e.g. 4cb8957b1778",
+        },
+      },
+      required: ["bookId"],
+    },
+  },
+  {
+    name: "plan_translation",
+    description:
+      "Server-side translation plan for a book: pending chapters with character/block/image counts and suggested parallel parts (split by ~60k chars unless 'parts' is given). Works fully over MCP for remote servers. Pass prompt: true to include the translation prompt and instructions.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
+        },
+        parts: {
+          type: "integer",
+          description: "Optional number of parallel parts to split pending chapters into.",
+        },
+        prompt: {
+          type: "boolean",
+          description: "Include the full translation prompt and instructions in the response.",
+        },
+      },
+      required: ["bookId"],
+    },
+  },
+  {
+    name: "verify_translation",
+    description:
+      "Server-side end-to-end verification of a translated book: checks status=done, pendingChapters, tocTranslationRequired, titleZh/authorZh translation, pendingImages, non-Chinese chapter titles, PDF block counts (against layout.json), missing/out-of-order image placeholders, translated.pdf presence/size, and README.md/toc.md. Returns { ok, issues, warnings, ... } and works fully over MCP for remote servers.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
+        },
+      },
+      required: ["bookId"],
+    },
+  },
+  {
+    name: "get_pdf_chapter_blocks",
+    description:
+      "Return per-chapter PDF layout block counts (and optionally block ids) from layout.json, so remote clients can validate paragraph counts before saving chapters without reading layout.json locally.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: {
+          type: "string",
+          description: "Book id (upload id).",
+        },
+        include_block_ids: {
+          type: "boolean",
+          description: "Include the ordered block ids for each chapter (default false).",
         },
       },
       required: ["bookId"],
@@ -668,6 +728,36 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
       return textContent(JSON.stringify({ ok: true, ...job }, null, 2));
     }
 
+    case "plan_translation": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const parts =
+        typeof args.parts === "number" && Number.isFinite(args.parts)
+          ? args.parts
+          : undefined;
+      const result = await planBookTranslation(bookId, {
+        parts,
+        prompt: args.prompt === true,
+      });
+      return textContent(JSON.stringify(result, null, 2));
+    }
+
+    case "verify_translation": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const result = await verifyBookTranslation(bookId);
+      return textContent(JSON.stringify(result, null, 2));
+    }
+
+    case "get_pdf_chapter_blocks": {
+      const bookId = String(args.bookId ?? "").trim();
+      if (!bookId) return textContent("Error: 'bookId' is required", true);
+      const result = await getPdfChapterBlocks(bookId, {
+        includeBlockIds: args.include_block_ids === true,
+      });
+      return textContent(JSON.stringify(result, null, 2));
+    }
+
     case "list_book_images": {
       const bookId = String(args.bookId ?? "").trim();
       if (!bookId) return textContent("Error: 'bookId' is required", true);
@@ -866,7 +956,7 @@ async function handleRpc(message: any, request: Request): Promise<unknown | null
       capabilities: { tools: { listChanged: false } },
       serverInfo: SERVER_INFO,
       instructions:
-        "Shuyi (书译) MCP server. Use upload_file to store a file, list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters. Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations). For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': read source chapters with read_virtual_file, translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. For PDF books, the wrapper persists PDF layout blocks (layout.json) and rebuilds a layout-preserving translated.pdf after chapter saves; keep the same paragraph/heading count and order as the source chapter, or call save_pdf_page_translation with { bookId, page?, blocks: [{ blockId, text }] } (block ids such as p1-b0 from get_translation_job.pdf.pages) to place translations precisely. API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64).",
+        "Shuyi (书译) MCP server. Use upload_file to store a file, list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters. Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations). For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': read source chapters with read_virtual_file, translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. For PDF books, the wrapper persists PDF layout blocks (layout.json) and rebuilds a layout-preserving translated.pdf after chapter saves; keep the same paragraph/heading count and order as the source chapter, or call save_pdf_page_translation with { bookId, page?, blocks: [{ blockId, text }] } (block ids such as p1-b0 from get_translation_job.pdf.pages) to place translations precisely. Use plan_translation for a server-side pending-chapter plan with block/image counts, get_pdf_chapter_blocks for per-chapter PDF block counts, and verify_translation for server-side end-to-end verification (status, pending chapters/images, titles, PDF blocks, image placeholders, translated.pdf, README.md/toc.md). API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64).",
     });
   }
 
