@@ -1679,11 +1679,11 @@ export default function ShuyiApp() {
               <div className="flex flex-col gap-4 p-4">
                 {readingBook ? (
                   <>
-                    <div className="flex flex-col items-center gap-3 text-center">
+                    <div className="flex flex-col items-center gap-2.5 text-center">
                       <img
                         src={`/api/books/${readingBook.id}/cover`}
                         alt={`${readingBook.titleZh} 封面`}
-                        className="aspect-[2/3] w-36 rounded-xl border border-border/70 bg-muted/40 object-cover shadow-sm"
+                        className="aspect-[2/3] w-24 rounded-lg border border-border/70 bg-muted/40 object-cover shadow-sm"
                       />
                       <div className="min-w-0 space-y-1">
                         <p className="text-sm leading-snug font-semibold">
