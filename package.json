@@ -11,7 +11,8 @@
     "prebuild": "node scripts/prepare-pdfjs.mjs",
     "build": "astro build",
     "preview": "astro preview",
-    "astro": "astro"
+    "astro": "astro",
+    "test": "node --import ./tests/register.mjs --test tests/*.test.mjs"
   },
   "dependencies": {
     "@astrojs/node": "^11.2.2",

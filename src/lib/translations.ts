@@ -187,7 +187,7 @@ function bookDir(id: string): string {
   return path.join(TRANSLATIONS_DIR, id);
 }
 
-function validateBookId(id: string): string {
+export function validateBookId(id: string): string {
   if (!/^[a-f0-9]{12}$/i.test(id)) throw new Error("Invalid book id");
   return id.toLowerCase();
 }
@@ -1357,7 +1357,7 @@ function joinTranslatedLines(lines: string[]): string {
  * Parse a translated Markdown chapter into heading/paragraph blocks in order,
  * ignoring image placeholders (which are not drawn into the PDF layout).
  */
-function parseTranslatedMarkdownBlocks(
+export function parseTranslatedMarkdownBlocks(
   markdown: string,
 ): Array<{ kind: "heading" | "paragraph"; text: string }> {
   const blocks: Array<{ kind: "heading" | "paragraph"; text: string }> = [];
@@ -1394,7 +1394,7 @@ function parseTranslatedMarkdownBlocks(
   return blocks;
 }
 
-function applyTranslatedBlocksToStore(
+export function applyTranslatedBlocksToStore(
   store: PdfTranslationStore,
   entries: PdfLayoutChapterBlock[],
   translatedBlocks: Array<{ text: string }>,

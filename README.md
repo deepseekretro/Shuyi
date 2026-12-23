@@ -19,6 +19,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3
 - 书籍插图：EPUB / MOBI 中的图片在解析阶段提取到 `translations/<bookId>/images/`，原文与译文用 `![说明](../images/img-0001.jpg)` 占位保留，阅读器通过 `GET /api/books/[id]/images/[name]` 展示（加载失败显示占位卡片）；保存译文时若模型漏掉图片占位会自动补回
 - 插图文字翻译与重建：不使用 OCR 工具，而是通过 MCP `get_book_image`（或 `read_virtual_file` 读取 `/library/<bookId>/images/<name>`）把图片直接作为 MCP image content 喂给多模态大模型并附带提示词；模型识别外文文字、翻译为简体中文并重建图片（图像编辑/生成工具输出 base64，或生成完整 SVG），再用 `save_book_image` 提交。原图备份在 `translations/<bookId>/images/original/`，阅读器自动显示重建后的中文图片；无外文文字或已是中文的图片用 `mark_skipped: true` 标记
 - 删除上传文件（前端或 `DELETE /api/uploads/[name]`、MCP `delete_upload`）时会同步清理对应的翻译记录与译文目录，不残留「正在翻译」的书籍
+- 单书导出（Markdown / JSON / ZIP）与整站备份（ZIP）：支持 HTTP 下载与 MCP `export_book` / `create_backup`，详见下方「导出与备份」
 - 健康检查：`GET /api/health`
 
 ## 上传接口
@@ -64,6 +65,35 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
 - `GET /api/books/[id]/pdf?variant=original|translated`：在线查看 / 下载原始或版式译文 PDF（支持 Range）
 - `GET /api/reading-progress`：列出所有书籍的阅读进度
 - `GET / PUT / DELETE /api/books/[id]/reading-progress`：读取 / 保存 / 清除单本书的阅读进度（`kind` 为 `chapter` 或 `pdf`）
+- `GET /api/books/[id]/export?format=md|json|zip`：导出单本书（默认 `md`，支持 `HEAD`；返回附件下载与 UTF-8 文件名）
+- `GET /api/backup`：下载整站备份 ZIP（可选 `?includeUploads=1` 同时备份上传文件；支持 `HEAD`）
+
+## 导出与备份
+
+### 单书导出
+
+`GET /api/books/[id]/export?format=md|json|zip`（无效 book id / 格式返回 `400` JSON，书籍不存在返回 `404`，仍在预处理或尚无章节返回 `409`；`markdown` 视作 `md`）：
+
+- `format=md`（默认）：按阅读顺序合并的 Markdown，包含中文书名、`原书名`、`原作者：中文名（原名）`、目录与各章译文；未翻译或译文文件缺失的章节会给出占位提示而不是报错。`Content-Type: text/markdown; charset=utf-8`
+- `format=json`：结构化 JSON（`format: "shuyi-book-export"`、`version: 1`、`exportedAt`、`book` 元数据、`chapters` 译文内容、存在时的 `glossary` 与 `readingProgress`），不包含 `currentBatch`、`preprocess`、封面路径等内部临时字段。`Content-Type: application/json; charset=utf-8`
+- `format=zip`：可移植书籍包，包含 `README.md`、`toc.md`、`book.json`（同 JSON 导出结构）、存在时的 `glossary.json` / `reading-progress.json`、`chapters/*.md`、`source/*.md`、`images/`（重建后的中文插图）、`images/original/`（原图备份，若存在）与 `translated.pdf`（若存在）。`Content-Type: application/zip`
+
+ZIP 由内置的无依赖流式写入器生成（UTF-8 文件名、store / deflate 自适应），图片与 PDF 直接从磁盘流式写入临时归档，不会整本读入内存。
+
+### 整站备份
+
+`GET /api/backup`（可选 `?includeUploads=1` / `true`）返回 `shuyi-backup-YYYYMMDD-HHMMSS.zip`：
+
+- `manifest.json`：`version`、`createdAt`、`books`（包含 `book.json` 的书籍目录数）、`files`（归档内除 `manifest.json` 外的文件数）、`includesUploads`
+- `translations/**`：全部译文目录（`book.json`、章节目录、原文、插图、`layout.json`、`translated.pdf`、阅读进度、术语表等）
+- 可选 `uploads/**` 与 `uploads.json` 上传元数据列表（仅在 `includeUploads=1` 时）
+- 自动跳过临时 / 半成品文件（`*.tmp`、`*.part`、`.DS_Store` 等）与符号链接，写入过程中文件瞬时消失不会导致备份失败；归档同样流式写盘并在下载结束后清理临时文件
+- **不提供恢复接口**（不实现高风险的服务端解压）：恢复时手动停止服务，将 ZIP 中的 `translations/`（以及需要的 `uploads/`）解压回对应数据目录；`manifest.json` 仅用于核对备份内容与版本
+
+MCP 工具：
+
+- `export_book`：`bookId`、可选 `format`（`md` / `json` / `zip`，仅用于返回选中项）；返回书名 / 作者 / 章节统计与 `md`、`json`、`zip` 三种格式的绝对 / 相对下载 URL（基于请求的 `publicBaseUrl`）
+- `create_backup`：可选 `includeUploads: true`；返回书籍数、上传数、`relativeUrl` 与绝对下载 `url`；备份内容本身通过 HTTP 下载 ZIP 获取
 
 ## MCP 接口
 
@@ -86,6 +116,8 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
   - `save_pdf_page_translation`：`bookId`、`blocks`（或别名 `translations`，数组 `[{ blockId, text }]` 或映射 `{ blockId: text }`）、可选 `page`（校验 blockId 属于该页）、可选 `rebuild`（默认 `true`）；按块保存 PDF 译文并重建 `translated.pdf`，返回 `updated`、`translatedPdfFile`、`pdfBuildError`、`warnings`
   - `rebuild_translated_pdf`：`bookId`，从已保存的 `pdf-translations.json` 重新生成版式译文 `translated.pdf`（配合 `LIBREGET_DEFER_PDF_REBUILD=true` 批量保存后统一重建）
   - `update_translation_titles`：`bookId`、可选 `titleZh`（中文书名）、可选 `authorZh`（中文作者名）、可选 `titles`（`[{ chapter, title }]` 中文目录标题）；更新 `book.json` 并重新生成 `toc.md` / `README.md`
+  - `export_book`：`bookId`、可选 `format`（`md` / `json` / `zip`）；返回导出元数据与 Markdown / JSON / ZIP 下载 URL
+  - `create_backup`：可选 `includeUploads`（默认 `false`）；返回整站备份 ZIP 的摘要与下载 URL
 
 ### 标准 Runbook（纯 MCP）
 
@@ -133,8 +165,11 @@ LIBREGET_WEBHOOK_SECRET=<signing-secret>
 ```sh
 pnpm install
 pnpm build
+pnpm test
 HOST=127.0.0.1 PORT=4321 node --env-file=.env dist/server/entry.mjs
 ```
+
+`pnpm test` 使用 Node 内置测试运行器（`node --test`），通过 `tests/register.mjs` 解析 `@/*` 别名并把 `LIBREGET_TRANSLATION_DIR` / `LIBREGET_UPLOAD_DIR` 指向临时目录，不会读写真实的 `translations/` 与 `uploads/`；覆盖 ZIP 写入与解包校验、导出 Markdown / JSON / ZIP、整站备份（含 `includeUploads` 与临时文件 / 符号链接过滤）、上传扩展名嗅探与文件名清理、阅读进度校验、VFS 路径安全、章节保存与标题更新，以及 PDF 版式块解析 / 映射。测试依赖系统 `unzip` 校验归档完整性。
 
 `pnpm dev` / `pnpm build` 会先执行 `scripts/prepare-pdfjs.mjs`，把 `pdfjs-dist` 的 worker、cmaps 与 standard_fonts 复制到 `public/pdfjs/`（已 gitignore），供浏览器端 PDF 阅读器离线加载。中文字体默认读取 `assets/fonts/NotoSansSC-Regular.otf` 与 `NotoSansSC-Bold.otf`，也可用 `LIBREGET_FONT_DIR` 指定字体目录。
 
