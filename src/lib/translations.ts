@@ -1,9 +1,7 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import {
   initKf8File,
   initMobiFile,
@@ -31,8 +29,7 @@ import {
   type UploadRecord,
 } from "@/lib/uploads";
 import { isWebhookConfigured, notifyWebhook } from "@/lib/webhook";
-
-const execFileAsync = promisify(execFile);
+import { extractZipToDirectory } from "@/lib/unzip";
 
 export const TRANSLATIONS_DIR =
   process.env.LIBREGET_TRANSLATION_DIR || path.resolve(process.cwd(), "translations");
@@ -194,7 +191,7 @@ export function validateBookId(id: string): string {
 
 const bookLocks = new Map<string, Promise<unknown>>();
 
-async function withBookLock<T>(bookId: string, task: () => Promise<T>): Promise<T> {
+export async function withBookLock<T>(bookId: string, task: () => Promise<T>): Promise<T> {
   const previous = bookLocks.get(bookId) ?? Promise.resolve();
   const run = previous.catch(() => undefined).then(task);
   const tail = run.catch(() => undefined);
@@ -659,10 +656,7 @@ async function findEpubCoverFile(
 async function extractEpubCover(filePath: string): Promise<CoverImage | null> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "shuyi-cover-"));
   try {
-    await execFileAsync("unzip", ["-q", "-o", filePath, "-d", tempDir], {
-      timeout: 60000,
-      maxBuffer: 20 * 1024 * 1024,
-    });
+    await extractZipToDirectory(filePath, tempDir);
     const container = await fs.readFile(path.join(tempDir, "META-INF", "container.xml"), "utf8");
     const rootfile = /full-path="([^"]+)"/i.exec(container)?.[1];
     if (!rootfile) return null;
@@ -695,10 +689,7 @@ async function extractEpub(
 }> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "shuyi-epub-"));
   try {
-    await execFileAsync("unzip", ["-q", "-o", filePath, "-d", tempDir], {
-      timeout: 60000,
-      maxBuffer: 20 * 1024 * 1024,
-    });
+    await extractZipToDirectory(filePath, tempDir);
     await onProgress?.({
       stage: "unpacking",
       label: "正在解析 EPUB 目录结构…",

@@ -1,11 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import { TRANSLATIONS_DIR } from "@/lib/translations";
+import { openZip } from "@/lib/unzip";
 import {
   BookExportError,
   buildBookExportJson,
@@ -26,7 +25,28 @@ import {
   summarizeBackupSources,
 } from "@/lib/backup";
 
-const execFileAsync = promisify(execFile);
+async function withZip(filePath, fn) {
+  const archive = await openZip(filePath);
+  try {
+    return await fn(archive);
+  } finally {
+    await archive.close();
+  }
+}
+
+function zipEntry(archive, name) {
+  const entry = archive.entries.find((candidate) => candidate.path === name);
+  assert.ok(entry, `ZIP entry not found: ${name}`);
+  return entry;
+}
+
+async function zipText(archive, name) {
+  return (await archive.readEntry(zipEntry(archive, name))).toString("utf8");
+}
+
+async function zipBuffer(archive, name) {
+  return archive.readEntry(zipEntry(archive, name));
+}
 
 const BOOK_ID = "e1e2e3e4e5f6";
 const MINIMAL_ID = "f1f2f3f4f5f6";
@@ -293,42 +313,39 @@ test("zip export bundles chapters, source, images, extras and translated.pdf", a
   try {
     assert.equal(archive.fileName, "示例书.zip");
     assert.ok(archive.size > 0);
-    const testResult = await execFileAsync("unzip", ["-t", archive.filePath]);
-    assert.match(testResult.stdout, /No errors detected/);
-    const listing = await execFileAsync("unzip", ["-Z1", archive.filePath]);
-    const entries = listing.stdout.trim().split("\n");
-    assert.deepEqual(entries, [
-      "README.md",
-      "toc.md",
-      "book.json",
-      "glossary.json",
-      "reading-progress.json",
-      "chapters/0001.md",
-      "source/0001.md",
-      "source/0002.md",
-      "images/img-0001.jpg",
-      "images/original/img-0001.jpg",
-      "translated.pdf",
-    ]);
-    assert.equal(entries.some((entry) => entry.endsWith(".tmp") || entry.endsWith(".part")), false);
-    assert.equal(entries.includes("chapters/0002.md"), false);
+    await withZip(archive.filePath, async (zip) => {
+      // readEntry validates CRC32 and sizes for every entry it reads.
+      const entries = [];
+      for (const entry of zip.entries) {
+        await zip.readEntry(entry);
+        entries.push(entry.path);
+      }
+      assert.deepEqual(entries, [
+        "README.md",
+        "toc.md",
+        "book.json",
+        "glossary.json",
+        "reading-progress.json",
+        "chapters/0001.md",
+        "source/0001.md",
+        "source/0002.md",
+        "images/img-0001.jpg",
+        "images/original/img-0001.jpg",
+        "translated.pdf",
+      ]);
+      assert.equal(entries.some((entry) => entry.endsWith(".tmp") || entry.endsWith(".part")), false);
+      assert.equal(entries.includes("chapters/0002.md"), false);
 
-    const readme = await execFileAsync("unzip", ["-p", archive.filePath, "README.md"]);
-    assert.equal(readme.stdout, "# CUSTOM README\n");
-    const chapter = await execFileAsync("unzip", ["-p", archive.filePath, "chapters/0001.md"]);
-    assert.equal(
-      chapter.stdout,
-      await fs.readFile(path.join(bookDir, "chapters", "0001.md"), "utf8"),
-    );
-    const bookJson = JSON.parse(
-      (await execFileAsync("unzip", ["-p", archive.filePath, "book.json"])).stdout,
-    );
-    assert.equal(bookJson.format, "shuyi-book-export");
-    assert.equal(bookJson.book.id, BOOK_ID);
-    const pdf = await execFileAsync("unzip", ["-p", archive.filePath, "translated.pdf"], {
-      encoding: "buffer",
+      assert.equal(await zipText(zip, "README.md"), "# CUSTOM README\n");
+      assert.equal(
+        await zipText(zip, "chapters/0001.md"),
+        await fs.readFile(path.join(bookDir, "chapters", "0001.md"), "utf8"),
+      );
+      const bookJson = JSON.parse(await zipText(zip, "book.json"));
+      assert.equal(bookJson.format, "shuyi-book-export");
+      assert.equal(bookJson.book.id, BOOK_ID);
+      assert.equal((await zipBuffer(zip, "translated.pdf")).toString("utf8"), "%PDF-1.7 fake translated");
     });
-    assert.equal(pdf.stdout.toString("utf8"), "%PDF-1.7 fake translated");
   } finally {
     await archive.cleanup();
   }
@@ -338,20 +355,17 @@ test("zip export bundles chapters, source, images, extras and translated.pdf", a
   // Minimal book: fallback README.md/toc.md are generated and optional files omitted.
   const minimal = await exportBookZip(MINIMAL_ID);
   try {
-    const listing = await execFileAsync("unzip", ["-Z1", minimal.filePath]);
-    const entries = listing.stdout.trim().split("\n");
-    assert.deepEqual(entries, [
-      "README.md",
-      "toc.md",
-      "book.json",
-      "chapters/0001.md",
-      "source/0001.md",
-    ]);
-    const readme = await execFileAsync("unzip", ["-p", minimal.filePath, "README.md"]);
-    assert.ok(readme.stdout.includes("# 小书"));
-    assert.ok(readme.stdout.includes("- 原书名：Mini"));
-    const toc = await execFileAsync("unzip", ["-p", minimal.filePath, "toc.md"]);
-    assert.ok(toc.stdout.includes("[唯一一章](chapters/0001.md)"));
+    await withZip(minimal.filePath, async (zip) => {
+      assert.deepEqual(
+        zip.entries.map((entry) => entry.path),
+        ["README.md", "toc.md", "book.json", "chapters/0001.md", "source/0001.md"],
+      );
+      const readme = await zipText(zip, "README.md");
+      assert.ok(readme.includes("# 小书"));
+      assert.ok(readme.includes("- 原书名：Mini"));
+      const toc = await zipText(zip, "toc.md");
+      assert.ok(toc.includes("[唯一一章](chapters/0001.md)"));
+    });
   } finally {
     await minimal.cleanup();
   }
@@ -420,30 +434,32 @@ test("backup archive packs manifest, translations and optional uploads safely", 
         files: 6,
         includesUploads: false,
       });
-      assert.match((await execFileAsync("unzip", ["-t", base.filePath])).stdout, /No errors detected/);
-      const listing = await execFileAsync("unzip", ["-Z1", base.filePath]);
-      const entries = listing.stdout.trim().split("\n");
-      assert.deepEqual(entries, [
-        `translations/${BOOK_ID}/book.json`,
-        `translations/${BOOK_ID}/chapters/0001.md`,
-        `translations/${BOOK_ID}/images/a.jpg`,
-        `translations/${MINIMAL_ID}/book.json`,
-        `translations/${MINIMAL_ID}/source/0001.md`,
-        "translations/notes.txt",
-        "manifest.json",
-      ]);
-      for (const forbidden of ["tmp", ".part", "secret", "link.txt", "linked-dir", "uploads/"]) {
-        assert.equal(
-          entries.some((entry) => entry.includes(forbidden)),
-          false,
-          `backup should not contain ${forbidden}`,
-        );
-      }
-      const manifest = JSON.parse(
-        (await execFileAsync("unzip", ["-p", base.filePath, "manifest.json"])).stdout,
-      );
-      assert.equal(manifest.files, 6);
-      assert.equal(manifest.includesUploads, false);
+      await withZip(base.filePath, async (zip) => {
+        const entries = [];
+        for (const entry of zip.entries) {
+          await zip.readEntry(entry);
+          entries.push(entry.path);
+        }
+        assert.deepEqual(entries, [
+          `translations/${BOOK_ID}/book.json`,
+          `translations/${BOOK_ID}/chapters/0001.md`,
+          `translations/${BOOK_ID}/images/a.jpg`,
+          `translations/${MINIMAL_ID}/book.json`,
+          `translations/${MINIMAL_ID}/source/0001.md`,
+          "translations/notes.txt",
+          "manifest.json",
+        ]);
+        for (const forbidden of ["tmp", ".part", "secret", "link.txt", "linked-dir", "uploads/"]) {
+          assert.equal(
+            entries.some((entry) => entry.includes(forbidden)),
+            false,
+            `backup should not contain ${forbidden}`,
+          );
+        }
+        const manifest = JSON.parse(await zipText(zip, "manifest.json"));
+        assert.equal(manifest.files, 6);
+        assert.equal(manifest.includesUploads, false);
+      });
     } finally {
       await base.cleanup();
     }
@@ -460,33 +476,35 @@ test("backup archive packs manifest, translations and optional uploads safely", 
       // 6 translation files + 2 upload files + uploads.json metadata, manifest excluded.
       assert.equal(full.manifest.files, 9);
       assert.equal(full.manifest.books, 2);
-      assert.match((await execFileAsync("unzip", ["-t", full.filePath])).stdout, /No errors detected/);
-      const listing = await execFileAsync("unzip", ["-Z1", full.filePath]);
-      const entries = listing.stdout.trim().split("\n");
-      assert.ok(entries.includes("uploads.json"));
-      assert.ok(entries.includes("manifest.json"));
-      assert.ok(entries.includes(`uploads/${BOOK_ID}__demo.epub`));
-      assert.ok(entries.includes(`uploads/${MINIMAL_ID}__note.md`));
-      assert.equal(entries.some((entry) => entry.includes(".part")), false);
-      assert.equal(entries.some((entry) => entry.includes("link.txt")), false);
-      assert.equal(entries.some((entry) => entry.includes(".mcp-uploads")), false);
+      await withZip(full.filePath, async (zip) => {
+        const entries = [];
+        for (const entry of zip.entries) {
+          await zip.readEntry(entry);
+          entries.push(entry.path);
+        }
+        assert.ok(entries.includes("uploads.json"));
+        assert.ok(entries.includes("manifest.json"));
+        assert.ok(entries.includes(`uploads/${BOOK_ID}__demo.epub`));
+        assert.ok(entries.includes(`uploads/${MINIMAL_ID}__note.md`));
+        assert.equal(entries.some((entry) => entry.includes(".part")), false);
+        assert.equal(entries.some((entry) => entry.includes("link.txt")), false);
+        assert.equal(entries.some((entry) => entry.includes(".mcp-uploads")), false);
 
-      const metadata = JSON.parse(
-        (await execFileAsync("unzip", ["-p", full.filePath, "uploads.json"])).stdout,
-      );
-      assert.equal(metadata.version, 1);
-      assert.equal(metadata.count, 2);
-      assert.equal(metadata.uploads.length, 2);
-      const epubMeta = metadata.uploads.find((u) => u.storedName === `${BOOK_ID}__demo.epub`);
-      assert.equal(epubMeta?.id, BOOK_ID);
-      assert.equal(epubMeta?.name, "demo.epub");
-      assert.equal(epubMeta?.size, 10);
-      assert.equal(epubMeta?.mime, "application/epub+zip");
-      assert.equal(epubMeta?.extension, ".epub");
-      assert.equal(epubMeta?.uploadedAt, (await fs.stat(path.join(uploadsDir, `${BOOK_ID}__demo.epub`))).mtime.toISOString());
+        const metadata = JSON.parse(await zipText(zip, "uploads.json"));
+        assert.equal(metadata.version, 1);
+        assert.equal(metadata.count, 2);
+        assert.equal(metadata.uploads.length, 2);
+        const epubMeta = metadata.uploads.find((u) => u.storedName === `${BOOK_ID}__demo.epub`);
+        assert.equal(epubMeta?.id, BOOK_ID);
+        assert.equal(epubMeta?.name, "demo.epub");
+        assert.equal(epubMeta?.size, 10);
+        assert.equal(epubMeta?.mime, "application/epub+zip");
+        assert.equal(epubMeta?.extension, ".epub");
+        assert.equal(epubMeta?.uploadedAt, (await fs.stat(path.join(uploadsDir, `${BOOK_ID}__demo.epub`))).mtime.toISOString());
 
-      const content = await execFileAsync("unzip", ["-p", full.filePath, `translations/${BOOK_ID}/chapters/0001.md`]);
-      assert.equal(content.stdout, "译文");
+        const content = await zipText(zip, `translations/${BOOK_ID}/chapters/0001.md`);
+        assert.equal(content, "译文");
+      });
     } finally {
       await full.cleanup();
     }
@@ -529,8 +547,12 @@ test("backup handles missing source directories", async () => {
     try {
       assert.equal(archive.manifest.books, 0);
       assert.equal(archive.manifest.files, 1); // uploads.json only
-      const listing = await execFileAsync("unzip", ["-Z1", archive.filePath]);
-      assert.deepEqual(listing.stdout.trim().split("\n"), ["uploads.json", "manifest.json"]);
+      await withZip(archive.filePath, async (zip) => {
+        assert.deepEqual(
+          zip.entries.map((entry) => entry.path),
+          ["uploads.json", "manifest.json"],
+        );
+      });
     } finally {
       await archive.cleanup();
     }

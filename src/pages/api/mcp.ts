@@ -45,6 +45,10 @@ import {
 } from "@/lib/translations";
 import { describeBookExport } from "@/lib/export";
 import { describeBackup } from "@/lib/backup";
+import {
+  normalizeRestoreConflict,
+  restoreBackupArchive,
+} from "@/lib/restore";
 
 export const prerender = false;
 
@@ -752,13 +756,36 @@ const TOOLS = [
   {
     name: "create_backup",
     description:
-      "Get a download URL and summary for a full ZIP backup of the Shuyi workspace (manifest.json + translations/**; pass includeUploads: true to also include uploads/** and uploads.json metadata). The ZIP is downloaded over HTTP; restore is manual.",
+      "Get a download URL and summary for a full ZIP backup of the Shuyi workspace (manifest.json + translations/**; pass includeUploads: true to also include uploads/** and uploads.json metadata). The ZIP is downloaded over HTTP. To restore a backup, upload the ZIP with upload_file or the chunked upload workflow and call restore_backup (or POST it to /api/backup/restore).",
     inputSchema: {
       type: "object",
       properties: {
         includeUploads: {
           type: "boolean",
           description: "Also include uploads/** and uploads.json metadata in the ZIP (default false).",
+        },
+      },
+    },
+  },
+  {
+    name: "restore_backup",
+    description:
+      "Restore a Shuyi workspace backup ZIP that is already stored in uploads. Pass uploadId as the upload id, stored file name, or original file name returned by upload_file, finish_upload, or list_uploads (do not send ZIP bytes in this call; upload the ZIP first). The archive is staged and validated in a temporary directory (manifest.json, translations/<12-hex bookId>/book.json, uploads/**, uploads.json, CRC32, size limits and path safety) before anything is applied. conflict 'skip' (default) keeps existing books/uploads and reports them as skipped; 'overwrite' atomically swaps existing book folders with rollback and overwrites existing uploads. Unrelated books and uploads are never deleted. Returns the same summary as POST /api/backup/restore.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        uploadId: {
+          type: "string",
+          description: "Upload id, stored file name, or original file name of the backup ZIP (from upload_file, finish_upload, or list_uploads).",
+        },
+        filename: {
+          type: "string",
+          description: "Optional alias for uploadId (original file name or stored file name).",
+        },
+        conflict: {
+          type: "string",
+          enum: ["skip", "overwrite"],
+          description: "Conflict policy for existing books/uploads (default skip).",
         },
       },
     },
@@ -1635,6 +1662,36 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
       );
     }
 
+    case "restore_backup": {
+      const ref = String(args.uploadId ?? args.filename ?? "").trim();
+      if (!ref) {
+        return textContent(
+          "Error: 'uploadId' is required (upload the backup ZIP first with upload_file or the chunked upload workflow)",
+          true,
+        );
+      }
+      let conflict;
+      try {
+        conflict = normalizeRestoreConflict(args.conflict);
+      } catch (error) {
+        return textContent(
+          `Error: ${error instanceof Error ? error.message : String(error)}`,
+          true,
+        );
+      }
+      const record = await resolveUpload(ref);
+      if (!record) return textContent(`Error: upload not found: ${ref}`, true);
+      try {
+        const summary = await restoreBackupArchive(uploadFilePath(record), { conflict });
+        return textContent(JSON.stringify(summary, null, 2));
+      } catch (error) {
+        return textContent(
+          `Error: ${error instanceof Error ? error.message : String(error)}`,
+          true,
+        );
+      }
+    }
+
     default:
       return textContent(`Error: unknown tool: ${name}`, true);
   }
@@ -1661,7 +1718,7 @@ async function handleRpc(message: any, request: Request): Promise<unknown | null
       capabilities: { tools: { listChanged: false } },
       serverInfo: SERVER_INFO,
       instructions:
-        "Shuyi (书译) MCP server. Use upload_file to store a small file in one request (UTF-8 text via content or binary via content_base64), list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. For large files (e.g. large EPUB/PDF/MOBI up to the upload limit), do NOT send the whole file as one base64 JSON payload; use the chunked/resumable workflow begin_upload -> upload_file_chunk -> finish_upload instead (or abort_upload to discard an incomplete session). Each chunk carries at most 16 MB raw bytes (4 MB recommended; base64 is encoded per chunk via content_base64, or text via content), chunks may arrive out of order, resending the same chunk_index overwrites it idempotently, total_chunks/chunk_index are validated, all chunks are required before finish_upload assembles the file, and the total obeys the upload limit (1 GB by default). Incomplete sessions live under UPLOADS_DIR/.mcp-uploads/<uploadId>/ and never appear in list_uploads; they are cleaned up on finish/abort/failure or after 24h of inactivity. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters; upload_file and finish_upload wait for preprocessing by default and return translation metadata, while finish_upload accepts wait_for_processing: false (or async: true) to return immediately with translation.processing: true and translation.bookPath (then poll GET /api/books/<bookId> for book.preprocess stage/label/progress and book.status/message, or call get_translation_job, which waits for preprocessing and surfaces preprocessing errors). Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations, glossary.json holds the shared terminology). Large list responses (list_uploads, list_virtual_files, get_translation_job, list_book_images) are paginated: pass offset/limit and follow nextOffset while hasMore is true. Long files should be read in chunks with read_virtual_file's offset + max_chars; responses include totalChars, truncated, hasMore and nextOffset. For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': call get_glossary before translating and follow its source→target terminology consistently, record important new names/terms with update_glossary so parallel sub-agents share them, read source chapters with read_virtual_file (reading subsequent chunks via offset until nextOffset is null), translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For very long chapters whose full payload is too large, use save_translation_chapter_chunk with chunk_index/total_chunks instead; partial chunks do not count as translated until all chunks arrive and the final chunk finalizes exactly like save_translation_chapter. For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. For PDF books, the wrapper persists PDF layout blocks (layout.json) and rebuilds a layout-preserving translated.pdf after chapter saves; keep the same paragraph/heading count and order as the source chapter, or call save_pdf_page_translation with { bookId, page?, blocks: [{ blockId, text }] } (block ids such as p1-b0 from get_translation_job.pdf.pages) to place translations precisely. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one sub-agent per suggested part, each translating only its assigned chapters via read_virtual_file + save_translation_chapter), then merge titles/images and verify. Use plan_translation for a server-side pending-chapter plan with block/image counts, glossary guidance and dispatch instructions, get_pdf_chapter_blocks for per-chapter PDF block counts, and verify_translation for server-side end-to-end verification (status, pending chapters/images, titles, PDF blocks, image placeholders, translated.pdf, README.md/toc.md). Use export_book to get Markdown/JSON/ZIP download URLs for a book, and create_backup to get a full workspace backup ZIP download URL. API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64); MCP chunked upload: begin_upload -> upload_file_chunk -> finish_upload (abort with abort_upload).",
+        "Shuyi (书译) MCP server. Use upload_file to store a small file in one request (UTF-8 text via content or binary via content_base64), list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. For large files (e.g. large EPUB/PDF/MOBI up to the upload limit), do NOT send the whole file as one base64 JSON payload; use the chunked/resumable workflow begin_upload -> upload_file_chunk -> finish_upload instead (or abort_upload to discard an incomplete session). Each chunk carries at most 16 MB raw bytes (4 MB recommended; base64 is encoded per chunk via content_base64, or text via content), chunks may arrive out of order, resending the same chunk_index overwrites it idempotently, total_chunks/chunk_index are validated, all chunks are required before finish_upload assembles the file, and the total obeys the upload limit (1 GB by default). Incomplete sessions live under UPLOADS_DIR/.mcp-uploads/<uploadId>/ and never appear in list_uploads; they are cleaned up on finish/abort/failure or after 24h of inactivity. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters; upload_file and finish_upload wait for preprocessing by default and return translation metadata, while finish_upload accepts wait_for_processing: false (or async: true) to return immediately with translation.processing: true and translation.bookPath (then poll GET /api/books/<bookId> for book.preprocess stage/label/progress and book.status/message, or call get_translation_job, which waits for preprocessing and surfaces preprocessing errors). Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations, glossary.json holds the shared terminology). Large list responses (list_uploads, list_virtual_files, get_translation_job, list_book_images) are paginated: pass offset/limit and follow nextOffset while hasMore is true. Long files should be read in chunks with read_virtual_file's offset + max_chars; responses include totalChars, truncated, hasMore and nextOffset. For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': call get_glossary before translating and follow its source→target terminology consistently, record important new names/terms with update_glossary so parallel sub-agents share them, read source chapters with read_virtual_file (reading subsequent chunks via offset until nextOffset is null), translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For very long chapters whose full payload is too large, use save_translation_chapter_chunk with chunk_index/total_chunks instead; partial chunks do not count as translated until all chunks arrive and the final chunk finalizes exactly like save_translation_chapter. For illustrations, call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive the image directly as MCP image content with a prompt; do NOT use OCR tools. Translate foreign text in the image to Simplified Chinese, rebuild the image preserving layout and style (with an image editing/generation tool, or as a complete SVG using Noto Sans SC), and submit it with save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. For PDF books, the wrapper persists PDF layout blocks (layout.json) and rebuilds a layout-preserving translated.pdf after chapter saves; keep the same paragraph/heading count and order as the source chapter, or call save_pdf_page_translation with { bookId, page?, blocks: [{ blockId, text }] } (block ids such as p1-b0 from get_translation_job.pdf.pages) to place translations precisely. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one sub-agent per suggested part, each translating only its assigned chapters via read_virtual_file + save_translation_chapter), then merge titles/images and verify. Use plan_translation for a server-side pending-chapter plan with block/image counts, glossary guidance and dispatch instructions, get_pdf_chapter_blocks for per-chapter PDF block counts, and verify_translation for server-side end-to-end verification (status, pending chapters/images, titles, PDF blocks, image placeholders, translated.pdf, README.md/toc.md). Use export_book to get Markdown/JSON/ZIP download URLs for a book, and create_backup to get a full workspace backup ZIP download URL. To restore a backup, upload the backup ZIP (upload_file or chunked begin_upload -> upload_file_chunk -> finish_upload) and call restore_backup with uploadId (id, stored name, or file name from list_uploads) and conflict 'skip' (default; keeps existing books/uploads and reports them as skipped) or 'overwrite' (atomic book swap with rollback, overwrites existing uploads; unrelated data is never deleted). The same restore is available over HTTP as POST /api/backup/restore with multipart field 'file', raw application/zip, or JSON { uploadId, conflict }. API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64); MCP chunked upload: begin_upload -> upload_file_chunk -> finish_upload (abort with abort_upload).",
     });
   }
 

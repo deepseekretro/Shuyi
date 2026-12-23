@@ -1,11 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import { crc32, crc32Update, shouldStoreEntry, ZipWriter } from "@/lib/zip";
+import { extractZipToDirectory, openZip } from "@/lib/unzip";
 import {
   attachmentDisposition,
   isTransientFileName,
@@ -14,8 +13,6 @@ import {
   safeDownloadName,
   walkRegularFiles,
 } from "@/lib/archive-files";
-
-const execFileAsync = promisify(execFile);
 
 async function withTempDir(prefix, fn) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -105,12 +102,7 @@ test("ZipWriter writes UTF-8 names, store/deflate entries and a valid archive", 
     );
     await writer.close();
 
-    // `unzip -t` validates CRCs, data descriptors and the central directory.
-    const testResult = await execFileAsync("unzip", ["-t", out]);
-    assert.match(testResult.stdout, /No errors detected/);
-
-    // Parse the central directory directly so the UTF-8 name check does not
-    // depend on the system unzip locale (POSIX/C locale garbles UTF-8 output).
+    // Parse the central directory directly for raw header invariants.
     const central = await readCentralDirectory(out);
     assert.deepEqual(
       central.map((entry) => entry.name),
@@ -128,15 +120,33 @@ test("ZipWriter writes UTF-8 names, store/deflate entries and a valid archive", 
     assert.equal(byName["dir/doc.pdf"].uncompressedSize, pdfBytes.length);
     assert.equal(byName["dir/big.txt"].uncompressedSize, Buffer.byteLength(bigText));
 
-    const text = await execFileAsync("unzip", ["-p", out, "dir/big.txt"], {
-      maxBuffer: 10 * 1024 * 1024,
-    });
-    assert.equal(text.stdout, bigText);
-    const pdf = await execFileAsync("unzip", ["-p", out, "dir/doc.pdf"], {
-      encoding: "buffer",
-      maxBuffer: 10 * 1024 * 1024,
-    });
-    assert.deepEqual(pdf.stdout, pdfBytes);
+    // Pure-JS reader validates CRCs / sizes while reading every entry.
+    const archive = await openZip(out);
+    try {
+      assert.deepEqual(
+        archive.entries.map((entry) => entry.path),
+        ["中文/说明.txt", "empty.txt", "dir/big.txt", "dir/doc.pdf"],
+      );
+      assert.equal(
+        (await archive.readEntry(archive.entries[0])).toString("utf8"),
+        "书译导出测试\n".repeat(10),
+      );
+      const extractedRoot = path.join(dir, "extracted");
+      await archive.close();
+      const result = await extractZipToDirectory(out, extractedRoot);
+      assert.equal(result.entries, 4);
+      assert.equal(
+        await fs.readFile(path.join(extractedRoot, "dir", "big.txt"), "utf8"),
+        bigText,
+      );
+      assert.deepEqual(
+        await fs.readFile(path.join(extractedRoot, "dir", "doc.pdf")),
+        pdfBytes,
+      );
+      assert.equal(await fs.readFile(path.join(extractedRoot, "empty.txt"), "utf8"), "");
+    } finally {
+      await archive.close().catch(() => undefined);
+    }
   });
 });
 
