@@ -1840,11 +1840,25 @@ function imageRefKey(ref: string): string {
   return ref.split(/[?#]/)[0].split("/").pop() || ref;
 }
 
+function missingImageRefs(sourceRefs: string[], translatedRefs: string[]): string[] {
+  const remaining = new Map<string, number>();
+  for (const ref of translatedRefs) {
+    const key = imageRefKey(ref);
+    remaining.set(key, (remaining.get(key) ?? 0) + 1);
+  }
+  return sourceRefs.filter((ref) => {
+    const key = imageRefKey(ref);
+    const count = remaining.get(key) ?? 0;
+    if (count === 0) return true;
+    remaining.set(key, count - 1);
+    return false;
+  });
+}
+
 function ensureImagePlaceholders(source: string, translated: string): string {
-  const sourceRefs = Array.from(new Set(imageRefsInMarkdown(source)));
+  const sourceRefs = imageRefsInMarkdown(source);
   if (sourceRefs.length === 0) return translated;
-  const existing = new Set(imageRefsInMarkdown(translated).map(imageRefKey));
-  const missing = sourceRefs.filter((ref) => !existing.has(imageRefKey(ref)));
+  const missing = missingImageRefs(sourceRefs, imageRefsInMarkdown(translated));
   if (missing.length === 0) return translated;
   const suffix = missing.map((ref) => `![图片](${ref})`).join("\n\n");
   return `${translated.replace(/\s+$/, "")}\n\n${suffix}\n`;
@@ -1924,10 +1938,82 @@ function batchChapterPayload(
     );
 }
 
+type IllustrationDecision = "undecided" | "accepted" | "declined";
+
+function illustrationDecisionPath(bookId: string): string {
+  return path.join(bookDir(bookId), "illustration-choice.json");
+}
+
+async function readIllustrationDecision(bookId: string): Promise<IllustrationDecision> {
+  try {
+    const record = JSON.parse(await fs.readFile(illustrationDecisionPath(bookId), "utf8"));
+    const decision = record?.decision;
+    if (decision === "accepted" || decision === "declined") return decision;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+  }
+  return "undecided";
+}
+
+function illustrationTranslationScope(
+  bookId: string,
+  decision: IllustrationDecision,
+  pendingCount: number,
+) {
+  const decisionRequired = pendingCount > 0 && decision === "undecided";
+  const shouldProcess = pendingCount > 0 && decision === "accepted";
+  const question = decisionRequired
+    ? {
+        text: `这本书有 ${pendingCount} 张待处理插图。要一并处理插图吗？（是：翻译图中的外文；否：只翻译正文和书籍信息，保留原图。）`,
+        tool: "get_translation_job",
+        choices: [
+          { label: "是", arguments: { bookId, process_illustrations: true } },
+          { label: "否", arguments: { bookId, process_illustrations: false } },
+        ],
+      }
+    : undefined;
+  const instructions = [
+    "无论插图选择如何，正文、书名、作者和目录翻译可独立进行，译文始终保留所有图片占位符和原路径。",
+    ...(question
+      ? [
+          `由主 Agent 询问用户：“${question.text}” 若用户已明确给出偏好，直接记录，无需再问。通过 get_translation_job 或 plan_translation 的 process_illustrations 参数记录答复：是为 true，否为 false。`,
+          "在记录同意前，不要领取插图、将插图交给模型处理、提交重建图或把插图标为跳过。无法询问用户时，保留未决定状态并报告仍有待处理插图。",
+        ]
+      : []),
+    ...(decision === "declined"
+      ? ["用户选择仅翻译正文和书籍信息。保留图片原样，不领取、不重建、不标记为跳过；如用户日后同意，传 process_illustrations: true 继续处理待处理插图。"]
+      : []),
+    ...(shouldProcess
+      ? ["用户已同意处理插图。由主 Agent 安排现有多模态插图工作流，不使用 OCR；处理完毕后检查 illustrations.pendingCount 为 0。"]
+      : []),
+  ].join(" ");
+  return {
+    decision,
+    decisionRequired,
+    shouldProcess,
+    pendingCount,
+    ...(question ? { question } : {}),
+    instructions,
+  };
+}
+
+function translationInstructions(illustrations: ReturnType<typeof illustrationTranslationScope>): string {
+  return [
+    "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter and update titleZh, authorZh and chapter titles with update_translation_titles.",
+    "Call get_glossary before translating and follow the shared terminology. Save newly discovered names and terms with update_glossary so text workers share them.",
+    "Preserve every image placeholder such as ![caption](../images/img-0001.jpg) with its path unchanged.",
+    illustrations.instructions,
+    "For books with many chapters, use plan_translation to dispatch parallel sub-agents; each translates only its assigned chapters over MCP and never processes illustrations. The coordinating agent manages metadata, illustration choice and verify_translation.",
+    "For long job lists, page through chapters with offset/limit, images with image_offset/image_limit, and PDF pages with page_offset/page_limit; follow the respective pagination.nextOffset.",
+    "Read long chapters in chunks with read_virtual_file (offset/max_chars, follow nextOffset until null). Save very long chapters with save_translation_chapter_chunk (chunk_index/total_chunks) instead of one huge save_translation_chapter call.",
+    "For PDF books, preserve paragraph/heading count and order so translations map back onto layout blocks. For per-block control, use save_pdf_page_translation with block IDs from get_translation_job.pdf.pages or /library/<bookId>/layout.json.",
+  ].join(" ");
+}
+
 function buildTranslationPrompt(
   book: BookRecord,
   imageCount: number,
-  pendingImageCount = imageCount,
+  illustrations: ReturnType<typeof illustrationTranslationScope>,
   glossary: GlossaryEntry[] = [],
 ): string {
   const glossaryPreview = glossary
@@ -1935,20 +2021,22 @@ function buildTranslationPrompt(
     .map((entry) => `${entry.source}=${entry.target}`)
     .join("；");
   const lines = [
-    `你是专业图书译者。请把《${book.title}》完整翻译为简体中文。`,
+    `你是专业图书译者。请把《${book.title}》的正文和书籍信息完整翻译为简体中文。`,
     `- bookId：${book.id}`,
     `- 原文语言：${book.sourceLang || "未知"}${book.author ? `；作者：${book.author}` : ""}`,
-    `- 章节数：${book.chapters.length}${imageCount > 0 ? `；插图数：${imageCount}（待处理 ${pendingImageCount}）` : ""}`,
+    `- 章节数：${book.chapters.length}${imageCount > 0 ? `；插图数：${imageCount}（待处理 ${illustrations.pendingCount}）` : ""}`,
     `- 原文路径：/library/${book.id}/source/{四位章节号}.md`,
     `- 译文保存路径：/library/${book.id}/chapters/{四位章节号}.md`,
     `- 术语表：/library/${book.id}/glossary.json（当前 ${glossary.length} 条，调用 get_glossary 查看全部）`,
-    ...(imageCount > 0 ? [`- 插图路径：/library/${book.id}/images/{文件名}`] : []),
+    ...(illustrations.shouldProcess ? [`- 插图路径：/library/${book.id}/images/{文件名}`] : []),
     ...(book.sourceType === "pdf"
       ? [
           `- 版式数据：/library/${book.id}/layout.json（PDF 文本块坐标，blockId 形如 p1-b0）`,
           `- 版式译文 PDF：保存章节后自动生成 /library/${book.id}/translated.pdf（保留原页面、图片、图表与分页）`,
         ]
       : []),
+    "",
+    illustrations.instructions,
     "",
     "处理要求：",
   ];
@@ -1957,7 +2045,7 @@ function buildTranslationPrompt(
     `${step++}. 逐章完整翻译为自然流畅的简体中文，不漏译、不概括、不添加原文没有的内容；保留 Markdown 标题、段落、列表、引用、表格等结构。读取原文用 read_virtual_file，若返回 hasMore/nextOffset，用 offset 继续读取直到 nextOffset 为 null，避免只翻译截断后的片段。`,
   );
   lines.push(
-    `${step++}. 并行翻译：章节较多时（例如超过 6 章或总字数超过 6 万），先调用 plan_translation 获取分段建议（parts），然后自动并行派遣多个子 Agent（每个分段一个子 Agent，同时处理多个分段），让每个子 Agent 通过同一套 MCP 工具 read_virtual_file 读取自己负责的章节、翻译并调用 save_translation_chapter 保存；子 Agent 之间不要重复处理同一章，全部完成后由主 Agent 统一处理书名/作者/目录标题、插图与 verify_translation。服务端按书籍加锁串行落盘，并发保存是安全的；PDF 书籍在 LIBREGET_DEFER_PDF_REBUILD=true 时全部保存完成后调用 rebuild_translated_pdf 统一重建。`,
+    `${step++}. 并行翻译：章节较多时（例如超过 6 章或总字数超过 6 万），先调用 plan_translation 获取分段建议（parts），每个分段派一个子 Agent。子 Agent 只通过 read_virtual_file 和 save_translation_chapter 翻译自己负责的章节，不处理插图；由主 Agent 负责书名/作者/目录标题、插图选择与 verify_translation。服务端按书籍加锁串行保存；PDF 书籍在 LIBREGET_DEFER_PDF_REBUILD=true 时全部保存完成后调用 rebuild_translated_pdf 统一重建。`,
   );
   lines.push(
     `${step++}. 术语表：翻译前调用 get_glossary 获取本书共享术语表，并严格遵循其中人名、地名与专有名词的译名（并行子 Agent 共享同一术语表）。${glossary.length > 0 ? `当前已有 ${glossary.length} 条${glossaryPreview ? `：${glossaryPreview}${glossary.length > 60 ? "…（其余见 get_glossary）" : ""}` : ""}。` : "当前为空。"}翻译中发现重要人名、地名、术语时，调用 update_glossary 增量添加 { source, target, category?, note? }，供其他并行子 Agent 复用；不要随意改写或删除已有约定译名。`,
@@ -1965,9 +2053,9 @@ function buildTranslationPrompt(
   lines.push(
     `${step++}. 保留图片占位：原文中的 \`![说明](../images/xxx.jpg)\` 行必须保留在译文中，可翻译说明文字，但图片路径 \`../images/xxx.jpg\` 不得修改、删除或编造；没有图片的章节不要新增图片。`,
   );
-  if (imageCount > 0) {
+  if (illustrations.shouldProcess) {
     lines.push(
-      `${step++}. 翻译并重建插图文字：不要使用 OCR 工具。先用 claim_book_images 领取待处理图片（带租约，不标记完成；可用 worker 标识并行 Agent，lease_seconds 控制租约），再逐张调用 get_book_image（original: true 可查看原图备份；或 read_virtual_file 读取 /library/<bookId>/images/<name>）把图片直接交给多模态模型查看，识别图中所有外文文字并翻译为简体中文，重建图片时保持原图版式、配色、字体风格、图表结构、插画与装饰元素，只把外文文字替换为中文（数字、PART 01 等保留）。用图像编辑/生成工具重建后调用 save_book_image 或批量 save_book_images 提交 image_base64 / svg；截图、对话框、界面等难以重建的图片使用图注模式（mode: "caption" + caption_zh 或 caption），服务器保留原图并在下方绘制中文图注栏；没有外文文字或已是中文的图片传 mark_skipped: true（或 mode: "skip"）。批量提交逐项返回成功/失败，失败项不会被标记完成；未完成可 release_book_images，租约过期后可重新领取，误改可用 restore_book_images 从 images/original/ 回滚，进度与健康检查用 get_image_workflow / audit_book_images。直到 get_translation_job 的 pendingImages 为空。`,
+      `${step++}. 翻译并重建插图文字：不要使用 OCR 工具。先用 claim_book_images 领取待处理图片（带租约，不标记完成；可用 worker 标识插图处理者，lease_seconds 控制租约），再逐张调用 get_book_image（original: true 可查看原图备份；或 read_virtual_file 读取 /library/<bookId>/images/<name>）把图片直接交给多模态模型查看，识别图中所有外文文字并翻译为简体中文，重建图片时保持原图版式、配色、字体风格、图表结构、插画与装饰元素，只把外文文字替换为中文（数字、PART 01 等保留）。用图像编辑/生成工具重建后调用 save_book_image 或批量 save_book_images 提交 image_base64 / svg；截图、对话框、界面等难以重建的图片使用图注模式（mode: "caption" + caption_zh 或 caption），服务器保留原图并在下方绘制中文图注栏；没有外文文字或已是中文的图片传 mark_skipped: true（或 mode: "skip"）。批量提交逐项返回成功/失败，失败项不会被标记完成；未完成可 release_book_images，租约过期后可重新领取，误改可用 restore_book_images 从 images/original/ 回滚，进度与健康检查用 get_image_workflow / audit_book_images。`,
     );
   }
   if (book.sourceType === "pdf") {
@@ -1979,7 +2067,7 @@ function buildTranslationPrompt(
     `${step++}. 翻译书名、作者与目录：调用 save_translation_chapter 时必须传入该章的简体中文标题 \`title\`；全书章节保存后调用 update_translation_titles，传入中文书名 \`titleZh\`、中文作者名 \`authorZh\` 与全部章节中文标题 \`titles\`，确保 toc.md、README.md、界面书卡、作者和目录全部为中文（外文作者名请按通行译名翻译为简体中文）。`,
   );
   lines.push(
-    `${step++}. 通过 MCP 工具 save_translation_chapter 逐章保存译文（传 bookId、chapter、title、content）；仅当单章极长、一次提交载荷过大时，改用 save_translation_chapter_chunk 分块保存：按 chunk_index（从 0 开始）顺序提交 content 与 total_chunks（首块需带 title），最后一块到齐后服务端会用相同逻辑合并保存，重发同一块会覆盖，reset:true + chunk_index:0 可重新开始；普通章节不要分块。完成后调用 get_translation_job 检查 pendingChapters 为空、tocTranslationRequired 为 false${imageCount > 0 ? "、pendingImages 为空" : ""}${book.sourceType === "pdf" ? "、translatedPdfFile 已生成" : ""}。`,
+    `${step++}. 通过 MCP 工具 save_translation_chapter 逐章保存译文（传 bookId、chapter、title、content）；仅当单章极长、一次提交载荷过大时，改用 save_translation_chapter_chunk 分块保存：按 chunk_index（从 0 开始）顺序提交 content 与 total_chunks（首块需带 title），最后一块到齐后服务端会用相同逻辑合并保存，重发同一块会覆盖，reset:true + chunk_index:0 可重新开始；普通章节不要分块。完成后调用 get_translation_job 检查 pendingChapters 为空、tocTranslationRequired 为 false${illustrations.shouldProcess ? "、illustrations.pendingCount 为 0" : ""}${book.sourceType === "pdf" ? "、translatedPdfFile 已生成" : ""}。`,
   );
   lines.push(
     `${step++}. 书名原文：${book.title}${book.titleZh && book.titleZh !== book.title ? `；当前中文书名：${book.titleZh}` : ""}${book.author ? `；作者原文：${book.author}${book.authorZh ? `；当前中文作者：${book.authorZh}` : ""}` : ""}。`,
@@ -1994,6 +2082,8 @@ async function translationRequestPayload(
   pendingImageCount = imageCount,
 ): Promise<Record<string, unknown>> {
   const { glossary } = await readBookGlossary(book.id);
+  const decision = await readIllustrationDecision(book.id);
+  const illustrations = illustrationTranslationScope(book.id, decision, pendingImageCount);
   return {
     bookId: book.id,
     uploadId: book.uploadId,
@@ -2011,6 +2101,7 @@ async function translationRequestPayload(
     pendingCount: pendingChapterIndexes(book).length,
     imageCount,
     pendingImageCount,
+    illustrations,
     batch,
     batchChapters: batchChapterPayload(book, batch),
     sourceDir: `/library/${book.id}/source`,
@@ -2021,9 +2112,8 @@ async function translationRequestPayload(
     mcpEndpoint: "/api/mcp",
     localMcpEndpoint: "http://127.0.0.1:4321/api/mcp",
     tocTranslationRequired: true,
-    instructions:
-      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Call get_glossary before translating and follow the shared glossary terminology/names consistently; when you discover important names or terms, save them with update_glossary so parallel sub-agents share them. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations, follow the resumable image workflow: claim_book_images leases pending images without marking them done (reexpired leases are reclaimable; use release_book_images to return unfinished work); feed each image directly to a multimodal model with get_book_image (original: true previews the backup; no OCR tools), translate foreign text to Simplified Chinese and rebuild preserving layout/style, or use caption mode (save_book_image mode: \"caption\" with caption_zh/caption) for screenshots/dialogs to keep the original image with a Chinese caption bar underneath. Submit results in batches with save_book_images (per-item ok/error; failed items never become done) or singly with save_book_image (image_base64, svg, or mark_skipped: true / mode: \"skip\"); inspect progress and errors with get_image_workflow and audit_book_images, and roll back accidental changes with restore_book_images. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one per suggested part), each translating its assigned chapters over MCP with read_virtual_file and save_translation_chapter; then merge titles/images and run verify_translation. For very long chapters whose full payload is too large, save with save_translation_chapter_chunk (chunk_index, total_chunks) instead of one huge save_translation_chapter call. Large MCP list/file responses are paginated (offset/limit, nextOffset/hasMore); use get_translation_job with offset/limit for big chapter/image/page lists and read_virtual_file with offset/max_chars to read long chapters in chunks. For PDF books, keep the original paragraph/heading count and order in each chapter so the wrapper can map translations back onto the original PDF layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from get_translation_job.pdf.pages or /library/<bookId>/layout.json.",
-    prompt: buildTranslationPrompt(book, imageCount, pendingImageCount, glossary.entries),
+    instructions: translationInstructions(illustrations),
+    prompt: buildTranslationPrompt(book, imageCount, illustrations, glossary.entries),
   };
 }
 
@@ -2446,7 +2536,10 @@ export interface PdfJobPage {
   }>;
 }
 
-export async function getTranslationJob(bookId: string): Promise<{
+export async function getTranslationJob(
+  bookIdInput: string,
+  options: { processIllustrations?: boolean } = {},
+): Promise<{
   book: BookRecord;
   pdf?: {
     layout: boolean;
@@ -2469,6 +2562,11 @@ export async function getTranslationJob(bookId: string): Promise<{
   }>;
   ready: boolean;
   imageCount: number;
+  imagesTranslated: number;
+  imagesSkipped: number;
+  pendingImages: string[];
+  illustrations: ReturnType<typeof illustrationTranslationScope>;
+  imagePrompt?: string;
   titleZhTranslated: boolean;
   authorZhTranslated: boolean;
   tocTranslationRequired: boolean;
@@ -2483,14 +2581,28 @@ export async function getTranslationJob(bookId: string): Promise<{
   instructions: string;
   prompt: string;
 }> {
+  const bookId = validateBookId(bookIdInput);
   // If preprocessing is still running (e.g. upload triggered it in the
   // background), wait for it so MCP clients always receive a ready job.
   const pending = inFlight.get(bookId);
   if (pending) {
     await pending.catch(() => undefined);
   }
-  const book = await readBookRecord(bookId);
+  const { processIllustrations } = options;
+  const requestedDecision = processIllustrations === undefined
+    ? undefined
+    : processIllustrations ? "accepted" : "declined";
+  const book = requestedDecision === undefined
+    ? await readBookRecord(bookId)
+    : await withBookLock(bookId, async () => {
+        const current = await readBookRecord(bookId);
+        if (current && (await readIllustrationDecision(bookId)) !== requestedDecision) {
+          await writeJson(illustrationDecisionPath(bookId), { decision: requestedDecision });
+        }
+        return current;
+      });
   if (!book) throw new Error("Book not found");
+  const decision = requestedDecision ?? await readIllustrationDecision(bookId);
   const { glossary, exists: glossaryExists } = await readBookGlossary(bookId);
   const batch = book.currentBatch?.length ? book.currentBatch : pickBatch(book);
   const toc = book.chapters.map((chapter) => ({
@@ -2508,6 +2620,7 @@ export async function getTranslationJob(bookId: string): Promise<{
   const pendingImages = images
     .filter((image) => !image.translated && !image.skipped)
     .map((image) => image.name);
+  const illustrations = illustrationTranslationScope(bookId, decision, pendingImages.length);
 
   let pdf:
     | {
@@ -2555,7 +2668,8 @@ export async function getTranslationJob(bookId: string): Promise<{
     imagesTranslated: images.filter((image) => image.translated).length,
     imagesSkipped: images.filter((image) => image.skipped).length,
     pendingImages,
-    imagePrompt: imageTranslationPrompt(book, "<image-name>"),
+    illustrations,
+    ...(illustrations.shouldProcess ? { imagePrompt: imageTranslationPrompt(book, "<image-name>") } : {}),
     titleZhTranslated,
     authorZhTranslated,
     tocTranslationRequired:
@@ -2570,9 +2684,8 @@ export async function getTranslationJob(bookId: string): Promise<{
       count: glossary.entries.length,
       ...(glossary.updatedAt ? { updatedAt: glossary.updatedAt } : {}),
     },
-    instructions:
-      "Translate every chapter title, the book title and the author name(s) into Simplified Chinese. Call get_glossary before translating and follow the shared glossary terminology/names consistently; when you discover important names or terms, save them with update_glossary so parallel sub-agents share them. Pass the Chinese chapter title as 'title' to save_translation_chapter, and call update_translation_titles with titleZh, authorZh and all chapter titles so toc.md, README.md and the UI are fully Chinese. Preserve every image placeholder such as ![caption](../images/img-0001.jpg) exactly (path unchanged). For illustrations, use the resumable batch workflow: claim_book_images leases pending images without marking them done (expired leases can be reclaimed; release_book_images returns unfinished images); inspect each with get_book_image (original: true shows the backed-up original; no OCR tools); translate foreign text to Simplified Chinese and rebuild preserving layout/style, or use caption mode (save_book_image mode: \"caption\" with caption_zh/caption) for screenshots/dialogs so the original stays on top with a clean Chinese caption bar beneath. Submit results with save_book_images (per-item ok/error; failures never mark images done) or save_book_image (image_base64 or svg); mark images without foreign text or already in Chinese with mark_skipped: true (or mode: \"skip\"). Check progress/errors with get_image_workflow and audit_book_images, and roll back accidental changes with restore_book_images (images/original/). For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one per suggested part), each translating its assigned chapters over MCP with read_virtual_file and save_translation_chapter; then merge titles/images and run verify_translation. For very long chapters whose full payload is too large, save with save_translation_chapter_chunk (chunk_index, total_chunks) instead of one huge save_translation_chapter call. Large MCP list/file responses are paginated (offset/limit, nextOffset/hasMore); use get_translation_job with offset/limit for big chapter/image/page lists and read_virtual_file with offset/max_chars to read long chapters in chunks. For PDF books, keep the original paragraph/heading count and order in each chapter so translations map back onto layout blocks and rebuild translated.pdf; you may also submit per-block translations with save_pdf_page_translation using block ids from pdf.pages or /library/<bookId>/layout.json.",
-    prompt: buildTranslationPrompt(book, images.length, pendingImages.length, glossary.entries),
+    instructions: translationInstructions(illustrations),
+    prompt: buildTranslationPrompt(book, images.length, illustrations, glossary.entries),
   };
 }
 
@@ -2619,10 +2732,10 @@ async function readBookFileText(bookId: string, relativePath: string): Promise<s
  */
 export async function planBookTranslation(
   bookIdInput: string,
-  options: { parts?: number; prompt?: boolean } = {},
+  options: { parts?: number; prompt?: boolean; processIllustrations?: boolean } = {},
 ) {
   const bookId = validateBookId(String(bookIdInput || "").trim());
-  const job = await getTranslationJob(bookId);
+  const job = await getTranslationJob(bookId, { processIllustrations: options.processIllustrations });
   const book = job.book;
   const pending = job.pendingChapters ?? [];
   const tocByIndex = new Map((job.toc ?? []).map((entry) => [entry.index, entry]));
@@ -2671,7 +2784,8 @@ export async function planBookTranslation(
     translatedDocuments: book.translatedDocuments,
     totalDocuments: book.totalDocuments,
     pendingChapters: pending,
-    pendingImages: job.pendingImages ?? [],
+    pendingImages: job.pendingImages,
+    illustrations: job.illustrations,
     tocTranslationRequired: job.tocTranslationRequired,
     glossary: job.glossary,
     ...(book.sourceType === "pdf"
@@ -2689,7 +2803,7 @@ export async function planBookTranslation(
       strategy: "parallel_subagents",
       suggestedSubagents: parts.length,
       instructions:
-        `Automatically dispatch one sub-agent per part in parallel (up to the number of parts). Give each sub-agent the bookId, its assigned chapter indexes/ids and source paths, and instruct it to translate only those chapters over MCP: call get_glossary to load the shared glossary at ${job.glossary.path} (${job.glossary.count} entries) and follow its terminology consistently, read each source path with read_virtual_file (use offset/max_chars while hasMore is true), translate into Simplified Chinese, save each chapter with save_translation_chapter (or save_translation_chapter_chunk with chunk_index/total_chunks for very long chapters), and save important newly discovered names/terms via update_glossary so parallel sub-agents share them. Sub-agents must not overlap chapters. After all sub-agents finish, the main agent updates titleZh/authorZh/all chapter titles with update_translation_titles, handles pendingImages, calls rebuild_translated_pdf when PDF rebuild was deferred, and runs verify_translation. Large list responses are paginated with offset/limit and hasMore/nextOffset.`,
+        `Dispatch one sub-agent per part in parallel. Give each sub-agent the bookId, its assigned chapter indexes/ids and source paths. Workers translate only their assigned chapter text and titles; they preserve image placeholders, never process illustrations and do not overlap chapters. Load the shared glossary at ${job.glossary.path} (${job.glossary.count} entries) with get_glossary, read source chapters with read_virtual_file (follow nextOffset), save with save_translation_chapter (or save_translation_chapter_chunk for very long chapters), and record newly discovered names/terms with update_glossary. The coordinating agent follows illustrations.instructions and independently updates titleZh/authorZh/chapter titles, calls rebuild_translated_pdf if PDF rebuild was deferred, and runs verify_translation.`,
     },
     ...(options.prompt ? { prompt: job.prompt, instructions: job.instructions } : {}),
   };
@@ -2702,6 +2816,8 @@ export async function planBookTranslation(
 export interface VerifyContentOptions {
   /** Treat warnings as failures too (default false: warnings never flip ok). */
   strict?: boolean;
+  /** Require image completion even after the user chose text-only translation. */
+  requireImageCompletion?: boolean;
   /** Offset for per-chapter stats (default 0). */
   offset?: number;
   /** Maximum per-chapter stats to return (default 100, max 500). */
@@ -2978,7 +3094,9 @@ export async function verifyBookTranslation(
   const issues: string[] = [];
   const warnings: string[] = [];
   const pendingChapters = job.pendingChapters ?? [];
-  const pendingImages = job.pendingImages ?? [];
+  const pendingImages = job.pendingImages;
+  const imageCompletionRequired = options.requireImageCompletion === true ||
+    job.illustrations.decision !== "declined";
   const toc = job.toc ?? [];
   const nonChineseTitles: Array<{ chapter: number; title: string }> = [];
   const blockMismatches: Array<{ chapter: number; blocks: number; expected: number }> = [];
@@ -3014,7 +3132,7 @@ export async function verifyBookTranslation(
   if (!job.authorZhTranslated) {
     issues.push("authorZh is not translated to Chinese");
   }
-  if (pendingImages.length > 0) {
+  if (imageCompletionRequired && pendingImages.length > 0) {
     issues.push(
       `pendingImages: ${pendingImages.length} (${pendingImages.slice(0, 10).join(", ")}${pendingImages.length > 10 ? ", …" : ""})`,
     );
@@ -3057,7 +3175,7 @@ export async function verifyBookTranslation(
     if (sourceRefs.length > 0) {
       const chapterRefs = imageRefsInMarkdown(chapterText);
       const chapterKeys = new Set(chapterRefs.map(imageRefKey));
-      const missing = sourceRefs.filter((ref) => !chapterKeys.has(imageRefKey(ref)));
+      const missing = missingImageRefs(sourceRefs, chapterRefs);
       if (missing.length > 0) {
         missingImagePlaceholders.push({ chapter: entry.index, missing });
       }
@@ -3308,6 +3426,9 @@ export async function verifyBookTranslation(
     totalDocuments: book.totalDocuments,
     pendingChapters,
     pendingImages,
+    pendingImagesTotal: pendingImages.length,
+    illustrationDecision: job.illustrations.decision,
+    imageCompletionRequired,
     tocTranslationRequired: job.tocTranslationRequired,
     ...(isPdf
       ? {
