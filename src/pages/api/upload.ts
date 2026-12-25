@@ -1,7 +1,7 @@
 import type { APIRoute } from "astro";
 import fs from "node:fs/promises";
 import { UploadTooLargeError, streamMultipartFile } from "@/lib/multipart";
-import { translateBook } from "@/lib/translations";
+import { queueBookTranslation } from "@/lib/translations";
 import {
   MAX_UPLOAD_BYTES,
   formatUploadLimit,
@@ -107,18 +107,30 @@ export const POST: APIRoute = async ({ request }) => {
       // Preprocess in the background so large EPUB/PDF/MOBI uploads do not
       // hold the HTTP request open. The frontend polls GET /api/books/[id]
       // and reads book.preprocess for stage/progress updates.
-      void translateBook(record.id).catch((error) => {
-        const message = error instanceof Error ? error.message : String(error);
-        if (!/deleted/i.test(message)) {
-          console.error("[upload] preprocess failed", record.id, error);
-        }
-      });
-      translation = {
-        ready: false,
-        processing: true,
-        bookPath: `/library/${record.id}`,
-        message: "文件已上传，正在后台解析原文…",
-      };
+      try {
+        const queued = await queueBookTranslation(record.id);
+        void queued.result.catch((error) => {
+          const message = error instanceof Error ? error.message : String(error);
+          if (!/deleted/i.test(message)) {
+            console.error("[upload] preprocess failed", record.id, error);
+          }
+        });
+        translation = {
+          ready: false,
+          processing: true,
+          bookPath: `/library/${record.id}`,
+          message: "文件已上传，正在后台解析原文…",
+        };
+      } catch (error) {
+        console.error("[upload] could not queue preprocessing", record.id, error);
+        translation = {
+          ready: false,
+          processing: false,
+          bookPath: `/library/${record.id}`,
+          message: "文件已上传，但后台解析任务入队失败，请重试",
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
     }
     return Response.json(
       {
