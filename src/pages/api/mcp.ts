@@ -23,6 +23,7 @@ import {
   uploadSessionChunk,
 } from "@/lib/upload-sessions";
 import {
+  EditConflict,
   auditBookImages,
   claimBookImages,
   deleteBook,
@@ -30,6 +31,7 @@ import {
   getBookImage,
   getImageWorkflow,
   getPdfChapterBlocks,
+  getTranslationChapter,
   getTranslationJob,
   listBookImages,
   listVfs,
@@ -38,6 +40,7 @@ import {
   rebuildBookTranslatedPdf,
   releaseBookImages,
   restoreBookImages,
+  rollbackTranslationChapter,
   saveBookImage,
   saveBookImages,
   savePdfPageTranslation,
@@ -47,6 +50,7 @@ import {
   updateBookGlossary,
   updateBookTitles,
   verifyBookTranslation,
+  type GlossaryEntry,
   type GlossaryInputEntry,
 } from "@/lib/translations";
 import { describeBookExport } from "@/lib/export";
@@ -408,6 +412,23 @@ const TOOLS = [
           type: "boolean",
           description:
             "If true, replace the whole glossary with the provided entries (default false = merge into existing glossary).",
+        },
+        baseline: {
+          type: "object",
+          description: "Opt in to conflict checks: for every changed or removed source, provide its previous entry from get_glossary, or null if it was absent. Unrelated changes merge. Incompatible with replace: true.",
+          additionalProperties: {
+            anyOf: [
+              { type: "null" },
+              {
+                type: "object",
+                properties: {
+                  source: { type: "string" }, target: { type: "string" },
+                  note: { type: "string" }, category: { type: "string" },
+                },
+                required: ["source", "target"],
+              },
+            ],
+          },
         },
       },
       required: ["bookId"],
@@ -777,6 +798,35 @@ const TOOLS = [
     },
   },
   {
+    name: "get_translation_chapter",
+    description: "Read the current translated chapter (content is null if pending), its revision, and up to ten prior versions. Specify a revision to inspect a historical version. For long content, follow nextOffset and pass the same revision on subsequent reads. Pass currentRevision as expectedRevision when saving or rolling back.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: { type: "string", description: "Book id (upload id)." },
+        chapter: { description: "1-based chapter index or chapter id." },
+        revision: { type: "string", description: "Version to inspect; defaults to the current version." },
+        offset: { type: "integer", description: "Character offset (default 0)." },
+        max_chars: { type: "integer", description: "Maximum characters to return (default 60000, max 200000)." },
+      },
+      required: ["bookId", "chapter"],
+    },
+  },
+  {
+    name: "rollback_translation_chapter",
+    description: "Restore an earlier translated chapter version using the standard save workflow. First use get_translation_chapter to inspect both versions. The current version must still match expectedRevision, and will be preserved in history.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: { type: "string", description: "Book id (upload id)." },
+        chapter: { description: "1-based chapter index or chapter id." },
+        revision: { type: "string", description: "Archived revision to restore." },
+        expectedRevision: { type: "string", description: "Current revision from get_translation_chapter." },
+      },
+      required: ["bookId", "chapter", "revision", "expectedRevision"],
+    },
+  },
+  {
     name: "save_translation_chapter",
     description:
       "Save one translated Chinese chapter and mark it done. 'title' is required and must be the Simplified Chinese chapter title used in the book's table of contents (toc.md). Keep image placeholders such as ![caption](../images/img-0001.jpg) from the source chapter intact; any missing image placeholders are appended automatically. For PDF books, keep the same number and order of headings/paragraphs as the source chapter: the server maps translated paragraphs back onto the original PDF layout blocks and automatically rebuilds translated.pdf (layout-preserving translated PDF). When the last pending chapter is saved, the wrapper builds toc.md/README.md, rebuilds translated.pdf for PDF books, marks the book done, and notifies the book.translated webhook. If more chapters remain, returns nextBatch and may notify book.translate_requested.",
@@ -797,6 +847,10 @@ const TOOLS = [
         content: {
           type: "string",
           description: "Translated Chinese chapter in Markdown, preserving paragraphs.",
+        },
+        expectedRevision: {
+          type: "string",
+          description: "Opt in to conflict checks with currentRevision from get_translation_chapter. On conflict, inspect the current chapter before retrying.",
         },
       },
       required: ["bookId", "chapter", "title", "content"],
@@ -838,6 +892,14 @@ const TOOLS = [
           type: "boolean",
           description:
             "If true, discard any in-progress chunks for this chapter and restart from chunk_index 0 (default false).",
+        },
+        expectedRevision: {
+          type: "string",
+          description: "Opt in to conflict checks with currentRevision from get_translation_chapter. Send the same value on every chunk.",
+        },
+        editId: {
+          type: "string",
+          description: "For revision-checked edits, use the editId returned by the first chunk on all later chunks and retries. You may provide your own unique editId on chunk 0 for retrying the first call.",
         },
       },
       required: ["bookId", "chapter", "chunk_index", "total_chunks", "content"],
@@ -1627,6 +1689,7 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
         entries: args.entries as GlossaryInputEntry[] | undefined,
         remove: args.remove as unknown[] | undefined,
         replace: args.replace === true,
+        baseline: args.baseline as Record<string, GlossaryEntry | null> | undefined,
       });
       return textContent(JSON.stringify({ ok: true, ...result }, null, 2));
     }
@@ -1846,6 +1909,33 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
       return textContent(JSON.stringify(result, null, 2));
     }
 
+    case "get_translation_chapter": {
+      const result = await getTranslationChapter(
+        String(args.bookId ?? "").trim(),
+        (args.chapter as number | string | undefined) ?? "",
+        args.revision === undefined ? undefined : String(args.revision),
+      );
+      const offset = Math.max(0, toInteger(args.offset) ?? 0);
+      const maxChars = Math.max(1, Math.min(200000, toInteger(args.max_chars) ?? 60000));
+      const content = result.version.content?.slice(offset, offset + maxChars) ?? null;
+      const totalChars = result.version.content?.length ?? 0;
+      const end = offset + (content?.length ?? 0);
+      return textContent(JSON.stringify({
+        ok: true, ...result, version: { ...result.version, content },
+        offset, totalChars, nextOffset: end < totalChars ? end : null,
+      }, null, 2));
+    }
+
+    case "rollback_translation_chapter": {
+      const result = await rollbackTranslationChapter({
+        bookId: String(args.bookId ?? "").trim(),
+        chapter: (args.chapter as number | string | undefined) ?? "",
+        revision: typeof args.revision === "string" ? args.revision : "",
+        expectedRevision: args.expectedRevision as string,
+      });
+      return textContent(JSON.stringify({ ok: true, ...result }, null, 2));
+    }
+
     case "save_translation_chapter": {
       const bookId = String(args.bookId ?? "").trim();
       if (!bookId) return textContent("Error: 'bookId' is required", true);
@@ -1863,6 +1953,7 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
         chapter: (args.chapter as number | string | undefined) ?? "",
         title,
         content,
+        expectedRevision: args.expectedRevision as string | undefined,
       });
       return textContent(
         JSON.stringify(
@@ -1870,6 +1961,7 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
             ok: true,
             book: result.book,
             chapter: result.chapter,
+            revision: result.revision,
             nextBatch: result.nextBatch,
           },
           null,
@@ -1891,6 +1983,8 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
         totalChunks: toInteger(args.total_chunks) ?? Number.NaN,
         content,
         reset: args.reset === true,
+        expectedRevision: args.expectedRevision as string | undefined,
+        editId: args.editId as string | undefined,
       });
       return textContent(JSON.stringify({ ok: true, ...result }, null, 2));
     }
@@ -2110,6 +2204,11 @@ async function handleRpc(message: any, request: Request): Promise<unknown | null
       const result = await callTool(name, args, request);
       return jsonRpcResult(id, result);
     } catch (error) {
+      if (error instanceof EditConflict) {
+        return jsonRpcResult(id, textContent(JSON.stringify({
+          ok: false, error: error.message, code: error.code, ...error.details,
+        }), true));
+      }
       return jsonRpcResult(
         id,
         textContent(error instanceof Error ? error.message : String(error), true),

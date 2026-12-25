@@ -1,7 +1,9 @@
 import type { APIRoute } from "astro";
 import {
+  EditConflict,
   getBookGlossary,
   updateBookGlossary,
+  type GlossaryEntry,
   type GlossaryInputEntry,
   type UpdateBookGlossaryInput,
 } from "@/lib/translations";
@@ -11,6 +13,9 @@ export const prerender = false;
 const BOOK_ID_PATTERN = /^[a-f0-9]{12}$/i;
 
 function jsonError(error: unknown) {
+  if (error instanceof EditConflict) {
+    return Response.json({ ok: false, error: error.message, code: error.code, ...error.details }, { status: 409 });
+  }
   const message = error instanceof Error ? error.message : String(error);
   let status = 500;
   if (
@@ -18,6 +23,7 @@ function jsonError(error: unknown) {
     message === "'entries' must be an array" ||
     message === "'remove' must be an array" ||
     message.startsWith("'remove' entries") ||
+    message.startsWith("'baseline'") ||
     /^entries\[\d+\]\./.test(message)
   ) {
     status = 400;
@@ -84,6 +90,7 @@ export const PUT: APIRoute = async ({ params, request }) => {
         : {}),
       ...(payload.remove !== undefined ? { remove: payload.remove as unknown[] } : {}),
       ...(payload.replace !== undefined ? { replace: payload.replace as boolean } : {}),
+      ...(payload.baseline !== undefined ? { baseline: payload.baseline as Record<string, GlossaryEntry | null> } : {}),
     };
     const result = await updateBookGlossary(input);
     const glossary = {
