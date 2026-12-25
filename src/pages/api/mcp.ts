@@ -2,7 +2,6 @@ import type { APIRoute } from "astro";
 import fs from "node:fs/promises";
 import {
   IMAGE_MIME_TYPES,
-  deleteUpload,
   extractUploadText,
   formatUploadLimit,
   isTranslatableExtension,
@@ -26,7 +25,7 @@ import {
   EditConflict,
   auditBookImages,
   claimBookImages,
-  deleteBook,
+  deleteBookUpload,
   getBookGlossary,
   getBookImage,
   getImageWorkflow,
@@ -36,6 +35,7 @@ import {
   listBookImages,
   listVfs,
   planBookTranslation,
+  queueBookTranslation,
   readVfsFile,
   rebuildBookTranslatedPdf,
   releaseBookImages,
@@ -1248,12 +1248,24 @@ async function prepareUploadedBook(
 ): Promise<ToolTranslationSummary | undefined> {
   if (!isTranslatableExtension(record.extension)) return undefined;
   if (!options.waitForProcessing) {
-    void translateBook(record.id).catch((error) => {
-      const message = error instanceof Error ? error.message : String(error);
-      if (!/deleted/i.test(message)) {
-        console.error("[mcp] preprocess failed", record.id, error);
-      }
-    });
+    try {
+      const queued = await queueBookTranslation(record.id);
+      void queued.result.catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/deleted/i.test(message)) {
+          console.error("[mcp] preprocess failed", record.id, error);
+        }
+      });
+    } catch (error) {
+      console.error("[mcp] could not queue preprocessing", record.id, error);
+      return {
+        ready: false,
+        processing: false,
+        bookPath: `/library/${record.id}`,
+        message: `File uploaded, but background preprocessing could not be queued: ${error instanceof Error ? error.message : String(error)}`,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
     return {
       ready: false,
       processing: true,
@@ -1524,9 +1536,8 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
     case "delete_upload": {
       const id = String(args.id ?? "").trim();
       if (!id) return textContent("Error: 'id' is required", true);
-      const deleted = await deleteUpload(id);
+      const deleted = await deleteBookUpload(id);
       if (!deleted) return textContent(`Error: upload not found: ${id}`, true);
-      await deleteBook(deleted.id).catch(() => undefined);
       return textContent(JSON.stringify({ ok: true, deleted }, null, 2));
     }
 

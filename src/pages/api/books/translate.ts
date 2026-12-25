@@ -1,6 +1,6 @@
 import type { APIRoute } from "astro";
 import { isTranslatableExtension, resolveUpload } from "@/lib/uploads";
-import { translateBook } from "@/lib/translations";
+import { queueBookTranslation } from "@/lib/translations";
 
 export const prerender = false;
 
@@ -24,7 +24,8 @@ export const POST: APIRoute = async ({ request }) => {
       );
     }
 
-    void translateBook(upload.id, { force: Boolean(body?.force) }).catch((error) => {
+    const queued = await queueBookTranslation(upload.id, { force: Boolean(body?.force) });
+    void queued.result.catch((error) => {
       console.error("[translateBook]", upload.id, error);
     });
 

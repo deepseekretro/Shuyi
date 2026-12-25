@@ -22,6 +22,7 @@ import {
   type PdfTranslationStore,
 } from "@/lib/pdf-layout";
 import {
+  deleteUpload,
   isTranslatableExtension,
   listUploads,
   resolveUpload,
@@ -89,6 +90,7 @@ export interface PreprocessState {
   progress: number;
   startedAt: string;
   updatedAt: string;
+  retryable?: boolean;
 }
 
 type ExtractProgress = (update: {
@@ -225,7 +227,12 @@ interface ExtractedBook {
   layout?: PdfLayout;
 }
 
-const inFlight = new Map<string, Promise<BookRecord>>();
+interface TranslationFlight {
+  result: Promise<BookRecord>;
+  preprocessing?: Promise<BookRecord>;
+}
+
+const inFlight = new Map<string, TranslationFlight>();
 const cancelledBookIds = new Set<string>();
 
 function bookDir(id: string): string {
@@ -293,6 +300,7 @@ async function readBookRecord(id: string): Promise<BookRecord | null> {
 }
 
 export async function listBooks(): Promise<BookRecord[]> {
+  await initializePreprocessing();
   await fs.mkdir(TRANSLATIONS_DIR, { recursive: true });
   let uploadIds: Set<string> | null = null;
   try {
@@ -300,38 +308,65 @@ export async function listBooks(): Promise<BookRecord[]> {
   } catch {
     uploadIds = null;
   }
+  // A book directory may briefly be at its rollback path during publication.
+  const ids = new Set(inFlight.keys());
   const entries = await fs.readdir(TRANSLATIONS_DIR, { withFileTypes: true });
-  const books: BookRecord[] = [];
   for (const entry of entries) {
-    if (!entry.isDirectory() || !/^[a-f0-9]{12}$/i.test(entry.name)) continue;
-    const book = await readBookRecord(entry.name);
-    if (!book) continue;
-    if (uploadIds && !uploadIds.has(book.id)) {
-      // The source upload was deleted: remove its translation record so it
-      // never lingers as "translating" in the library.
-      cancelledBookIds.add(book.id);
-      await fs.rm(bookDir(book.id), { recursive: true, force: true }).catch(() => undefined);
-      continue;
-    }
-    books.push(await withImageCounts(book));
+    if (entry.isDirectory() && /^[a-f0-9]{12}$/.test(entry.name)) ids.add(entry.name);
+  }
+  const books: BookRecord[] = [];
+  for (const id of ids) {
+    const book = await withBookLock(id, async () => {
+      if (uploadIds && !uploadIds.has(id) && !(await resolveUpload(id))) {
+        // Recheck under the publication lock: the upload listing is a snapshot.
+        await deleteBookUnlocked(id);
+        return null;
+      }
+      const current = await readBookStatus(id);
+      return current ? withImageCounts(current) : null;
+    });
+    if (book) books.push(book);
   }
   return books.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 export async function getBook(id: string): Promise<BookRecord | null> {
-  const book = await readBookRecord(id);
-  return book ? withImageCounts(book) : null;
+  if (!/^[a-f0-9]{12}$/i.test(id)) return null;
+  const bookId = validateBookId(id);
+  await initializePreprocessing();
+  return withBookLock(bookId, async () => {
+    const book = await readBookStatus(bookId);
+    return book ? withImageCounts(book) : null;
+  });
 }
 
 export async function deleteBook(id: string): Promise<BookRecord | null> {
-  const book = await readBookRecord(id);
-  if (!book) return null;
-  cancelledBookIds.add(book.id);
-  const flight = inFlight.get(book.id);
-  if (flight) await flight.catch(() => undefined);
-  await withBookLock(book.id, async () => {
-    await fs.rm(bookDir(book.id), { recursive: true, force: true });
+  if (!/^[a-f0-9]{12}$/i.test(id)) return null;
+  const bookId = validateBookId(id);
+  await initializePreprocessing();
+  return withBookLock(bookId, () => deleteBookUnlocked(bookId));
+}
+
+export async function deleteBookUpload(idOrName: string): Promise<UploadRecord | null> {
+  await initializePreprocessing();
+  const upload = await resolveUpload(idOrName);
+  if (!upload) return null;
+  return withBookLock(upload.id, async () => {
+    const deleted = await deleteUpload(upload.storedName);
+    if (deleted) await deleteBookUnlocked(upload.id);
+    return deleted;
   });
+}
+
+async function deleteBookUnlocked(id: string): Promise<BookRecord | null> {
+  const book = await readBookStatus(id);
+  if (!book) return null;
+  // Remove any rollback copy before removing the live directory so startup
+  // cannot mistake deletion for an interrupted publication.
+  await fs.rm(preprocessPreviousDir(id), { recursive: true, force: true });
+  await fs.rm(bookDir(id), { recursive: true, force: true });
+  cancelledBookIds.add(id);
+  inFlight.delete(id);
   return book;
 }
 
@@ -390,8 +425,6 @@ export async function ensureBookCover(
     if (!cover) return null;
     const coverFile = `cover.${cover.ext}`;
     await fs.writeFile(path.join(bookDir(bookId), coverFile), cover.data);
-    // Do not rewrite book.json here: cover requests can race with translateBook's
-    // initial book.json write and would overwrite chapters/progress with a stale record.
     return { data: cover.data, mime: cover.mime };
   });
 }
@@ -1949,8 +1982,7 @@ function authorNeedsTranslation(book: BookRecord): boolean {
   return !(zh && hasChinese(zh));
 }
 
-async function writeTocAndReadme(book: BookRecord): Promise<void> {
-  const targetDir = bookDir(book.id);
+async function writeTocAndReadme(book: BookRecord, targetDir = bookDir(book.id)): Promise<void> {
   const tocLines = book.chapters.map(
     (chapter) =>
       `${chapter.index}. [${chapter.title}](chapters/${chapter.id}.md) · ${chapter.charCount.toLocaleString()} 字`,
@@ -2783,20 +2815,21 @@ export async function getTranslationJob(
   prompt: string;
 }> {
   const bookId = validateBookId(bookIdInput);
-  // If preprocessing is still running (e.g. upload triggered it in the
-  // background), wait for it so MCP clients always receive a ready job.
-  const pending = inFlight.get(bookId);
-  if (pending) {
-    await pending.catch(() => undefined);
-  }
+  await initializePreprocessing();
+  // Wait for prepared files, not webhook delivery: the webhook recipient
+  // may itself call get_translation_job before acknowledging the request.
+  const { pending } = await withBookLock(bookId, async () => ({
+    pending: inFlight.get(bookId)?.preprocessing,
+  }));
+  await pending?.catch(() => undefined);
   const { processIllustrations } = options;
   const requestedDecision = processIllustrations === undefined
     ? undefined
     : processIllustrations ? "accepted" : "declined";
   const book = requestedDecision === undefined
-    ? await readBookRecord(bookId)
+    ? await withBookLock(bookId, () => readBookStatus(bookId))
     : await withBookLock(bookId, async () => {
-        const current = await readBookRecord(bookId);
+        const current = await readBookStatus(bookId);
         if (current && (await readIllustrationDecision(bookId)) !== requestedDecision) {
           await writeJson(illustrationDecisionPath(bookId), { decision: requestedDecision });
         }
@@ -5243,198 +5276,354 @@ export async function updateBookTitles(
   });
 }
 
-export async function translateBook(
+export const PREPROCESS_WORK_DIR = ".preprocess";
+export const PREPROCESS_JOB_FILE = ".preprocess-job.json";
+const preprocessWorkDir = path.join(TRANSLATIONS_DIR, PREPROCESS_WORK_DIR);
+
+interface PreprocessJob {
+  token: string;
+  force: boolean;
+  storedName: string;
+  sourceVersion: string;
+  sourceName: string;
+  sourceType: NonNullable<BookRecord["sourceType"]>;
+  state: PreprocessState;
+}
+
+function preprocessPreviousDir(id: string): string {
+  return path.join(preprocessWorkDir, `${id}.previous`);
+}
+
+function missingFile(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+async function readPreprocessJob(id: string): Promise<PreprocessJob | null> {
+  try {
+    const raw = await fs.readFile(path.join(bookDir(id), PREPROCESS_JOB_FILE), "utf8");
+    return JSON.parse(raw) as PreprocessJob;
+  } catch (error) {
+    if (missingFile(error)) return null;
+    throw error;
+  }
+}
+
+async function writePreprocessJob(id: string, job: PreprocessJob): Promise<void> {
+  await writeJson(path.join(bookDir(id), PREPROCESS_JOB_FILE), job);
+}
+
+function stateForJob(job: PreprocessJob, stage: PreprocessStage, label: string, progress = 0): PreprocessState {
+  return {
+    stage,
+    label,
+    progress,
+    startedAt: job.state.startedAt,
+    updatedAt: new Date().toISOString(),
+    ...(stage === "error" ? { retryable: true } : {}),
+  };
+}
+
+function isPreprocessing(state?: PreprocessState): boolean {
+  return Boolean(state && state.stage !== "done" && state.stage !== "error");
+}
+
+function preparingBook(id: string, job: PreprocessJob): BookRecord {
+  const title = stripBookExtension(job.sourceName);
+  return {
+    id,
+    uploadId: id,
+    sourceName: job.sourceName,
+    title,
+    titleZh: title,
+    targetLang: "zh-CN",
+    status: job.state.stage === "error" ? "error" : "translating",
+    progress: 0,
+    message: job.state.label,
+    preprocess: job.state,
+    totalDocuments: 0,
+    translatedDocuments: 0,
+    createdAt: job.state.startedAt,
+    updatedAt: job.state.updatedAt,
+    translationMode: "model",
+    sourceType: job.sourceType,
+    chapters: [],
+  };
+}
+
+async function readBookStatus(id: string): Promise<BookRecord | null> {
+  const book = await readBookRecord(id);
+  const job = await readPreprocessJob(id);
+  if (!job) return book;
+  // During a forced reparse, translation status/progress still describe the
+  // live book; only preprocess describes the replacement attempt.
+  if (book?.chapters.length) return { ...book, preprocess: job.state };
+  return preparingBook(id, job);
+}
+
+async function uploadVersion(upload: UploadRecord): Promise<string | null> {
+  try {
+    const stat = await fs.stat(uploadFilePath(upload));
+    return stat.isFile() ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}` : null;
+  } catch (error) {
+    if (missingFile(error)) return null;
+    throw error;
+  }
+}
+
+async function newPreprocessJob(upload: UploadRecord, force: boolean): Promise<PreprocessJob> {
+  if (!isTranslatableExtension(upload.extension)) {
+    throw new Error("Only EPUB, PDF, MOBI and AZW3 books can be translated right now");
+  }
+  const sourceVersion = await uploadVersion(upload);
+  if (!sourceVersion) throw new Error("Upload not found");
+  const extension = upload.extension.toLowerCase();
+  const sourceType = extension === ".pdf" ? "pdf" : extension === ".epub" ? "epub" : "mobi";
+  const now = new Date().toISOString();
+  return {
+    token: randomUUID(),
+    force,
+    storedName: upload.storedName,
+    sourceVersion,
+    sourceName: upload.name,
+    sourceType,
+    state: { stage: "queued", label: "等待解析原文…", progress: 0, startedAt: now, updatedAt: now },
+  };
+}
+
+let preprocessingStartup: Promise<void> | undefined;
+
+export function initializePreprocessing(): Promise<void> {
+  return preprocessingStartup ??= recoverPreprocessing().catch((error) => {
+    // Let a later request retry if recovery could not read the directory.
+    preprocessingStartup = undefined;
+    throw error;
+  });
+}
+
+async function recoverPreprocessing(): Promise<void> {
+  await fs.mkdir(preprocessWorkDir, { recursive: true });
+  for (const entry of await fs.readdir(preprocessWorkDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const previousId = /^([a-f0-9]{12})\.previous$/.exec(entry.name)?.[1];
+    const dir = path.join(preprocessWorkDir, entry.name);
+    if (previousId) {
+      // The presence of the live directory distinguishes a committed swap
+      // from an interruption between the two renames.
+      const live = await fs.lstat(bookDir(previousId)).catch((error) => {
+        if (missingFile(error)) return null;
+        throw error;
+      });
+      if (!live) {
+        await fs.rename(dir, bookDir(previousId));
+        continue;
+      }
+    } else if (!/^[a-f0-9]{12}-[a-f0-9-]{36}$/.test(entry.name)) {
+      continue;
+    }
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+
+  const uploads = new Map((await listUploads()).map((upload) => [upload.id, upload]));
+  const jobs: Array<{ upload: UploadRecord; job: PreprocessJob }> = [];
+  for (const entry of await fs.readdir(TRANSLATIONS_DIR, { withFileTypes: true })) {
+    const id = entry.name;
+    if (!entry.isDirectory() || !/^[a-f0-9]{12}$/.test(id)) continue;
+    const upload = uploads.get(id);
+    let job = await readPreprocessJob(id);
+    if (!job) {
+      // Old versions put their in-progress placeholder directly in book.json.
+      const legacy = await readBookRecord(id);
+      if (!legacy || legacy.chapters.length || !isPreprocessing(legacy.preprocess)) continue;
+      if (!upload || !isTranslatableExtension(upload.extension)) {
+        const now = new Date().toISOString();
+        const label = "找不到原文文件，请重新上传";
+        await writeJson(path.join(bookDir(id), "book.json"), {
+          ...legacy, status: "error", updatedAt: now, message: label,
+          preprocess: { ...legacy.preprocess, stage: "error", label, progress: 0, updatedAt: now },
+        });
+        continue;
+      }
+      job = await newPreprocessJob(upload, false);
+    }
+    if (!isPreprocessing(job.state)) continue;
+    if (!upload || upload.storedName !== job.storedName || (await uploadVersion(upload)) !== job.sourceVersion) {
+      job.state = stateForJob(job, "error", "原文文件已丢失或更改，请检查后重试");
+    } else if (job.force && job.state.stage !== "queued") {
+      job.state = stateForJob(job, "error", "重新解析已中断，原有译本已保留，请重试");
+    } else {
+      job.state = stateForJob(job, "queued", "等待解析原文…");
+      jobs.push({ upload, job });
+    }
+    await writePreprocessJob(id, job);
+  }
+  jobs.sort((a, b) => a.job.state.startedAt.localeCompare(b.job.state.startedAt));
+  for (const { upload, job } of jobs) schedulePreprocessing(upload, job);
+}
+
+// Serial extraction bounds both parser memory and staged writes across all
+// book IDs. Webhook delivery does not occupy the extraction slot.
+let preprocessTail: Promise<unknown> = Promise.resolve();
+
+function trackTranslation(id: string, result: Promise<BookRecord>, preprocessing?: Promise<BookRecord>): TranslationFlight {
+  const flight: TranslationFlight = { result, preprocessing };
+  inFlight.set(id, flight);
+  const cleanup = () => {
+    if (inFlight.get(id) === flight) inFlight.delete(id);
+  };
+  void result.then(cleanup, cleanup);
+  return flight;
+}
+
+function schedulePreprocessing(upload: UploadRecord, job: PreprocessJob): TranslationFlight {
+  const processing = preprocessTail.then(() => preprocessBook(upload, job));
+  preprocessTail = processing.catch(() => undefined);
+  return trackTranslation(upload.id, processing.then(dispatchPreparedTranslation), processing);
+}
+
+async function dispatchPreparedTranslation(book: BookRecord): Promise<BookRecord> {
+  const batch = book.currentBatch ?? [];
+  if (!autoDispatchBatches() || batch.length === 0) return book;
+  const flight = inFlight.get(book.id);
+  const notified = await notifyTranslationBatch(book, batch).catch((error) => {
+    console.error("[webhook] book.translate_requested", error);
+    return false;
+  });
+  if (notified) return book;
+  return withBookLock(book.id, async () => {
+    const current = await readBookRecord(book.id);
+    if (!current || inFlight.get(book.id) !== flight || current.updatedAt !== book.updatedAt) return book;
+    return markTranslationNotifyError(
+      current,
+      isWebhookConfigured()
+        ? "通知大模型翻译失败，请检查 Webhook 后重试"
+        : "未配置翻译 Webhook（LIBREGET_NOTIFY_WEBHOOK）",
+    );
+  });
+}
+
+async function resumeTranslation(book: BookRecord): Promise<BookRecord> {
+  const pending = pendingChapterIndexes(book);
+  if (pending.length === 0) {
+    book.status = "done";
+    book.progress = 100;
+    book.currentBatch = [];
+    book.message = "翻译完成";
+    await writeTocAndReadme(book);
+  } else {
+    const active = (book.currentBatch ?? []).filter((index) => pending.includes(index));
+    book.status = "translating";
+    book.currentBatch = active.length ? active : pickBatch(book);
+    book.progress = Math.min(94, Math.round((book.translatedDocuments / (book.chapters.length || 1)) * 94));
+    book.message = autoDispatchBatches()
+      ? `已通知大模型继续翻译（${book.translatedDocuments}/${book.chapters.length} 章）…`
+      : `等待大模型通过 MCP 继续翻译（${book.translatedDocuments}/${book.chapters.length} 章）…`;
+  }
+  book.updatedAt = new Date().toISOString();
+  await writeJson(path.join(bookDir(book.id), "book.json"), book);
+  return book;
+}
+
+/** Resolve when the background job has been recorded, without waiting for parsing. */
+export async function queueBookTranslation(
   idOrName: string,
   options: { force?: boolean } = {},
-): Promise<BookRecord> {
+): Promise<{ result: Promise<BookRecord> }> {
+  await initializePreprocessing();
   const upload = await resolveUpload(idOrName);
   if (!upload) throw new Error("Upload not found");
   const id = upload.id;
-
-  const existingFlight = inFlight.get(id);
-  if (existingFlight) return existingFlight;
-  cancelledBookIds.delete(id);
-
-  const task = (async (): Promise<BookRecord> => {
-    const assertNotCancelled = () => {
-      if (cancelledBookIds.has(id)) throw new Error("Upload was deleted");
-    };
-    assertNotCancelled();
+  return withBookLock(id, async () => {
+    const current = inFlight.get(id);
+    if (current) return current;
+    if (!(await uploadVersion(upload))) throw new Error("Upload not found");
+    cancelledBookIds.delete(id);
     const existing = await readBookRecord(id);
-    if (!options.force && existing?.status === "done") return existing;
+    if (!options.force && existing?.status === "done") return { result: Promise.resolve(existing) };
+    if (!options.force && existing && existing.totalDocuments > 0) {
+      const resumed = await resumeTranslation(existing);
+      return trackTranslation(id, Promise.resolve(resumed).then(dispatchPreparedTranslation));
+    }
+    const job = await newPreprocessJob(upload, Boolean(options.force));
+    await writePreprocessJob(id, job);
+    return schedulePreprocessing(upload, job);
+  });
+}
 
-    if (
-      !options.force &&
-      existing &&
-      existing.totalDocuments > 0 &&
-      (existing.status === "translating" || existing.status === "error")
-    ) {
-      const pending = pendingChapterIndexes(existing);
-      if (pending.length === 0) {
-        existing.status = "done";
-        existing.progress = 100;
-        existing.message = "翻译完成";
-        existing.currentBatch = [];
-        existing.updatedAt = new Date().toISOString();
-        await writeTocAndReadme(existing);
-        await writeJson(path.join(bookDir(id), "book.json"), existing);
-        return existing;
-      }
-      const active = existing.currentBatch ?? [];
-      const batch = active.some((idx) => pending.includes(idx))
-        ? active.filter((idx) => pending.includes(idx))
-        : pickBatch(existing);
-      existing.status = "translating";
-      existing.currentBatch = batch;
-      existing.progress = Math.min(
-        94,
-        Math.round((existing.translatedDocuments / (existing.chapters.length || 1)) * 94),
+export async function translateBook(idOrName: string, options: { force?: boolean } = {}): Promise<BookRecord> {
+  return (await queueBookTranslation(idOrName, options)).result;
+}
+
+class StalePreprocessJobError extends Error {}
+
+async function assertCurrentPreprocessJob(id: string, job: PreprocessJob): Promise<void> {
+  if ((await readPreprocessJob(id))?.token !== job.token) {
+    throw new StalePreprocessJobError("Preprocessing cancelled: book was deleted or replaced");
+  }
+}
+
+async function publishPreprocessedBook(upload: UploadRecord, job: PreprocessJob, targetDir: string): Promise<void> {
+  const id = upload.id;
+  await withBookLock(id, async () => {
+    await assertCurrentPreprocessJob(id, job);
+    if ((await uploadVersion(upload)) !== job.sourceVersion) throw new Error("Source upload was removed or changed");
+
+    const liveDir = bookDir(id);
+    const previous = preprocessPreviousDir(id);
+    await fs.rm(previous, { recursive: true, force: true });
+    await fs.rename(liveDir, previous);
+    try {
+      await fs.rename(targetDir, liveDir);
+    } catch (error) {
+      await fs.rename(previous, liveDir);
+      throw error;
+    }
+    await fs.rm(previous, { recursive: true, force: true }).catch((error) => {
+      console.error("[translate] could not clean up previous book", id, error);
+    });
+  });
+}
+
+async function preprocessBook(upload: UploadRecord, job: PreprocessJob): Promise<BookRecord> {
+  const id = upload.id;
+  const sourceType = job.sourceType;
+  const preparing = preparingBook(id, job);
+  const targetDir = path.join(preprocessWorkDir, `${id}-${job.token}`);
+  let lastPreprocessWrite = 0;
+  let lastPreprocessStage = "";
+  const reportPreprocess: ExtractProgress = async (update) => {
+    const nowMs = Date.now();
+    if (update.stage === lastPreprocessStage && nowMs - lastPreprocessWrite < 250) return;
+    lastPreprocessWrite = nowMs;
+    lastPreprocessStage = update.stage;
+    const progress = Math.max(0, Math.min(100, Math.round(update.progress)));
+    await withBookLock(id, async () => {
+      await assertCurrentPreprocessJob(id, job);
+      job.state = stateForJob(job, update.stage, update.label, progress);
+      await writePreprocessJob(id, job);
+    });
+  };
+
+  try {
+    await reportPreprocess({
+      stage: "reading",
+      label: `正在读取 ${sourceType.toUpperCase()} 文件…`,
+      progress: 5,
+    });
+    if ((await uploadVersion(upload)) !== job.sourceVersion) throw new Error("Source upload was removed or changed");
+    const extracted = await extractBook(upload, reportPreprocess);
+    if (extracted.documents.length === 0) {
+      throw new Error(
+        sourceType === "pdf"
+          ? "PDF 中没有可提取的文本（可能是扫描版）"
+          : sourceType === "mobi"
+            ? "MOBI 中没有可翻译的章节"
+            : "EPUB 中没有可翻译的章节",
       );
-      existing.message = autoDispatchBatches()
-        ? `已通知大模型继续翻译（${existing.translatedDocuments}/${existing.chapters.length} 章）…`
-        : `等待大模型通过 MCP 继续翻译（${existing.translatedDocuments}/${existing.chapters.length} 章）…`;
-      existing.updatedAt = new Date().toISOString();
-      await writeJson(path.join(bookDir(id), "book.json"), existing);
-      if (autoDispatchBatches()) {
-        const notified = await notifyTranslationBatch(existing, batch).catch((error) => {
-          console.error("[webhook] book.translate_requested", error);
-          return false;
-        });
-        if (!notified) {
-          return markTranslationNotifyError(
-            existing,
-            isWebhookConfigured()
-              ? "通知大模型翻译失败，请检查 Webhook 后重试"
-              : "未配置翻译 Webhook（LIBREGET_NOTIFY_WEBHOOK）",
-          );
-        }
-      }
-      return existing;
     }
 
-    if (!isTranslatableExtension(upload.extension)) {
-      throw new Error("Only EPUB, PDF, MOBI and AZW3 books can be translated right now");
-    }
-
-    const extension = upload.extension.toLowerCase();
-    const sourceType: "epub" | "pdf" | "mobi" =
-      extension === ".pdf" ? "pdf" : extension === ".mobi" || extension === ".azw3" ? "mobi" : "epub";
-    const now = new Date().toISOString();
-    const fallbackTitle = stripBookExtension(upload.name);
-    const targetDir = bookDir(id);
-    await fs.rm(targetDir, { recursive: true, force: true });
     await fs.mkdir(path.join(targetDir, "chapters"), { recursive: true });
     await fs.mkdir(path.join(targetDir, "source"), { recursive: true });
     await fs.mkdir(path.join(targetDir, "images"), { recursive: true });
-
-    const preprocessStartedAt = now;
-    const initialLabel =
-      sourceType === "pdf"
-        ? "正在读取 PDF 文件…"
-        : sourceType === "mobi"
-          ? "正在读取 MOBI 文件…"
-          : "正在读取 EPUB 文件…";
-    const preparing: BookRecord = {
-      id,
-      uploadId: upload.id,
-      sourceName: upload.name,
-      title: fallbackTitle,
-      titleZh: fallbackTitle,
-      targetLang: "zh-CN",
-      status: "translating",
-      progress: 0,
-      message: initialLabel,
-      preprocess: {
-        stage: "queued",
-        label: initialLabel,
-        progress: 2,
-        startedAt: preprocessStartedAt,
-        updatedAt: now,
-      },
-      totalDocuments: 0,
-      translatedDocuments: 0,
-      createdAt: now,
-      updatedAt: now,
-      translationMode: "model",
-      sourceType,
-      chapters: [],
-    };
-    await writeJson(path.join(targetDir, "book.json"), preparing);
-
-    let lastPreprocessWrite = 0;
-    let lastPreprocessStage = "";
-    const reportPreprocess: ExtractProgress = async (update) => {
-      if (cancelledBookIds.has(id)) return;
-      const nowMs = Date.now();
-      if (
-        update.stage === lastPreprocessStage &&
-        nowMs - lastPreprocessWrite < 250
-      ) {
-        return;
-      }
-      lastPreprocessWrite = nowMs;
-      lastPreprocessStage = update.stage;
-      const progress = Math.max(0, Math.min(100, Math.round(update.progress)));
-      preparing.preprocess = {
-        stage: update.stage,
-        label: update.label,
-        progress,
-        startedAt: preprocessStartedAt,
-        updatedAt: new Date().toISOString(),
-      };
-      preparing.message = update.label;
-      preparing.updatedAt = new Date().toISOString();
-      await writeJson(path.join(targetDir, "book.json"), preparing);
-    };
-
-    let extracted: ExtractedBook;
-    try {
-      await reportPreprocess({
-        stage: "reading",
-        label: initialLabel,
-        progress: 5,
-      });
-      extracted = await extractBook(upload, reportPreprocess);
-      assertNotCancelled();
-      if (extracted.documents.length === 0) {
-        throw new Error(
-          sourceType === "pdf"
-            ? "PDF 中没有可提取的文本（可能是扫描版）"
-            : sourceType === "mobi"
-              ? "MOBI 中没有可翻译的章节"
-              : "EPUB 中没有可翻译的章节",
-        );
-      }
-    } catch (error) {
-      if (cancelledBookIds.has(id)) throw error;
-      console.error("[translate] preprocess failed", id, error);
-      const rawMessage = error instanceof Error ? error.message : String(error);
-      const message = friendlyPreprocessError(sourceType, rawMessage);
-      const failed: BookRecord = {
-        ...preparing,
-        status: "error",
-        progress: 0,
-        message,
-        preprocess: {
-          stage: "error",
-          label: message,
-          progress: 0,
-          startedAt: preprocessStartedAt,
-          updatedAt: new Date().toISOString(),
-        },
-        updatedAt: new Date().toISOString(),
-      };
-      await writeJson(path.join(targetDir, "book.json"), failed);
-      await notifyWebhook("book.failed", {
-        bookId: failed.id,
-        uploadId: failed.uploadId,
-        title: failed.title,
-        sourceType,
-        error: failed.message,
-      }).catch((notifyError) => console.error("[webhook] book.failed", notifyError));
-      throw error;
-    }
-
     const extractedImages = extracted.images ?? [];
     await reportPreprocess({
       stage: "writing",
@@ -5514,7 +5703,6 @@ export async function translateBook(
       await writeJson(path.join(targetDir, "layout.json"), pdfLayout);
     }
 
-    assertNotCancelled();
     let coverFile: string | undefined;
     let coverMime: string | undefined;
     if (extracted.cover) {
@@ -5551,7 +5739,7 @@ export async function translateBook(
         stage: "done",
         label: `原文解析完成（${chapters.length} 章${extractedImages.length ? `、${extractedImages.length} 张图片` : ""}）`,
         progress: 100,
-        startedAt: preprocessStartedAt,
+        startedAt: job.state.startedAt,
         updatedAt: parsedAt,
       },
       totalDocuments: chapters.length,
@@ -5559,33 +5747,32 @@ export async function translateBook(
       updatedAt: parsedAt,
       chapters,
     };
-    const batch = pickBatch(initial);
-    initial.currentBatch = batch;
-    await writeTocAndReadme(initial);
+    initial.currentBatch = pickBatch(initial);
+    await writeTocAndReadme(initial, targetDir);
     await writeJson(path.join(targetDir, "book.json"), initial);
-
-    if (autoDispatchBatches()) {
-      const notified = await notifyTranslationBatch(initial, batch).catch((error) => {
-        console.error("[webhook] book.translate_requested", error);
-        return false;
-      });
-      if (!notified) {
-        return markTranslationNotifyError(
-          initial,
-          isWebhookConfigured()
-            ? "通知大模型翻译失败，请检查 Webhook 后重试"
-            : "未配置翻译 Webhook（LIBREGET_NOTIFY_WEBHOOK）",
-        );
-      }
-    }
+    await publishPreprocessedBook(upload, job, targetDir);
     return initial;
-  })();
-
-  inFlight.set(id, task);
-  try {
-    return await task;
+  } catch (error) {
+    if (error instanceof StalePreprocessJobError) throw error;
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    const message = friendlyPreprocessError(sourceType, rawMessage);
+    const failed = await withBookLock(id, async () => {
+      if ((await readPreprocessJob(id))?.token !== job.token) return false;
+      job.state = stateForJob(job, "error", message);
+      await writePreprocessJob(id, job);
+      return true;
+    });
+    if (failed) {
+      console.error("[translate] preprocess failed", id, error);
+      void notifyWebhook("book.failed", {
+        bookId: id, uploadId: upload.id, title: preparing.title, sourceType, error: message,
+      }).catch((notifyError) => console.error("[webhook] book.failed", notifyError));
+    }
+    throw error;
   } finally {
-    inFlight.delete(id);
+    await fs.rm(targetDir, { recursive: true, force: true }).catch((error) => {
+      console.error("[translate] could not clean up staging directory", id, error);
+    });
   }
 }
 

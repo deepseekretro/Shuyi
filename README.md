@@ -27,6 +27,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3
 - 删除上传文件（前端或 `DELETE /api/uploads/[name]`、MCP `delete_upload`）时会同步清理对应的翻译记录与译文目录，不残留「正在翻译」的书籍
 - MCP 大规模 / 长文本支持：每本书共享术语表 `translations/<bookId>/glossary.json`（`get_glossary` / `update_glossary`）；列表接口与翻译任务支持 `offset` / `limit` 分页（`total` / `hasMore` / `nextOffset`）；`read_virtual_file` 支持 `offset` + `max_chars` 分块读取；超长章节可用 `save_translation_chapter_chunk` 分块保存，全部到齐后按与 `save_translation_chapter` 相同逻辑合并落盘；大文件上传可用 MCP 分块 / 断点续传 `begin_upload` → `upload_file_chunk` → `finish_upload`（`abort_upload` 放弃），避免单个超大 base64 JSON 请求
 - 单书导出（Markdown / JSON / ZIP）与整站备份 / 安全恢复（ZIP）：支持 HTTP 下载与 MCP `export_book` / `create_backup`，以及 HTTP `POST /api/backup/restore` 与 MCP `restore_backup` 恢复备份，详见下方「导出与备份」
+- 后台解析恢复：解析任务状态（`queued` / `reading` / `extracting` / `writing` / `done` / `error`）持久化在 `translations/<bookId>/.preprocess-job.json`；服务启动（含首次上传前，由中间件触发）会自动恢复可安全续跑的排队 / 非强制任务，无法恢复的旧任务、被删除 / 过期完成或中断的 `force` 重解析会明确标记为 `error` 并提供 `retryable` 提示，不会复活已删除或已取消的数据；同一时间只解析一个大文件（按队列串行），失败不会占用后续任务
 - 译文内容质量校验：`verify_translation` 保留原有硬性检查与返回字段，额外对每章做覆盖率 / 中文字符占比（未翻译检测）、Markdown 标题 / 段落结构漂移、数字 / 百分比 / 年份一致性、术语表译名一致性与图片占位检查；内容问题默认仅作为 `warnings` 返回（不改变 `ok`），传 `strict: true` 时警告也会使 `ok: false`。返回 `quality` 汇总、`contentChecks`（支持 `offset` / `limit` 分页的每章统计）、`suspiciousChapters`、`missingNumbers`、`glossaryInconsistencies`
 - 健康检查：`GET /api/health`
 
@@ -66,7 +67,7 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
 接口：
 
 - `GET /api/books`：列出译文书籍与进度
-- `POST /api/books/translate`：`{ "id": "<uploadId>", "force": false }` 启动 / 继续 / 重新开始翻译
+- `POST /api/books/translate`：`{ "id": "<uploadId>", "force": false }` 启动 / 继续 / 重新开始翻译；`force: true` 会先在 `translations/.preprocess/<bookId>-<token>/` 暂存重新解析结果，成功后再原子替换 `translations/<bookId>/`，失败或中断时保留原有译文、术语表、进度并在 `book.preprocess` 中标记 `stage: "error"`、`retryable: true`（可再次调用重试）；同一 bookId 正在解析时重复请求复用同一任务
 - `GET /api/books/[id]`：书籍详情与章节目录
 - `DELETE /api/books/[id]`：删除译文
 - `GET /api/vfs?path=/library`：列出虚拟目录（书籍文件夹 → `source/`、`chapters/`、`images/`、`toc.md`、`README.md`、`book.json`）
@@ -249,7 +250,7 @@ pnpm test
 HOST=127.0.0.1 PORT=4321 node --env-file=.env dist/server/entry.mjs
 ```
 
-`pnpm test` 使用 Node 内置测试运行器（`node --test`），通过 `tests/register.mjs` 解析 `@/*` 别名并把 `LIBREGET_TRANSLATION_DIR` / `LIBREGET_UPLOAD_DIR` 指向临时目录，不会读写真实的 `translations/` 与 `uploads/`；覆盖纯 JS ZIP 读写（store / deflate / data descriptor / UTF-8 文件名 / ZIP64 读取 / 路径安全攻击 / CRC 与截断损坏 / zip-bomb 限制）、导出 Markdown / JSON / ZIP、整站备份（含 `includeUploads` 与临时文件 / 符号链接 / `.mcp-uploads` 会话过滤）、备份恢复（roundtrip、skip / overwrite、缺失上传、清单与结构校验、失败回滚、staging 清理、HTTP 200/400/404/413 与 MCP `restore_backup`）、上传扩展名嗅探与文件名清理、MCP 分块上传会话（乱序 / 幂等重试 / 校验 / 大小上限 / 清理与过期回收）、增强验收检查与术语表、阅读进度校验、VFS 路径安全、章节保存与标题更新、PDF 版式块解析 / 映射、插图工作流（领取 / 租约过期续跑、批量保存与部分失败、图注渲染、回滚、审计、持久化与清理、原图 / 缩略图路由与参数校验），以及前端体验辅助函数（上传测速 / ETA、目录过滤、正文与插图进度）。测试与运行时均不依赖系统 `unzip` CLI。
+`pnpm test` 使用 Node 内置测试运行器（`node --test`），通过 `tests/register.mjs` 解析 `@/*` 别名并把 `LIBREGET_TRANSLATION_DIR` / `LIBREGET_UPLOAD_DIR` 指向临时目录，不会读写真实的 `translations/` 与 `uploads/`；覆盖纯 JS ZIP 读写（store / deflate / data descriptor / UTF-8 文件名 / ZIP64 读取 / 路径安全攻击 / CRC 与截断损坏 / zip-bomb 限制）、导出 Markdown / JSON / ZIP、整站备份（含 `includeUploads` 与临时文件 / 符号链接 / `.mcp-uploads` 会话过滤）、备份恢复（roundtrip、skip / overwrite、缺失上传、清单与结构校验、失败回滚、staging 清理、HTTP 200/400/404/413 与 MCP `restore_backup`）、上传扩展名嗅探与文件名清理、MCP 分块上传会话（乱序 / 幂等重试 / 校验 / 大小上限 / 清理与过期回收）、增强验收检查与术语表、阅读进度校验、VFS 路径安全、章节保存与标题更新、PDF 版式块解析 / 映射、插图工作流（领取 / 租约过期续跑、批量保存与部分失败、图注渲染、回滚、审计、持久化与清理、原图 / 缩略图路由与参数校验），以及前端体验辅助函数（上传测速 / ETA、目录过滤、正文与插图进度）、后台解析恢复（持久化任务状态、启动自动恢复安全任务、中断的 `force` 重解析保留旧译本 / 术语表并标记可重试、删除取消后不复活、并发入队去重与暂存目录清理）。测试与运行时均不依赖系统 `unzip` CLI。
 
 `pnpm dev` / `pnpm build` 会先执行 `scripts/prepare-pdfjs.mjs`，把 `pdfjs-dist` 的 worker、cmaps 与 standard_fonts 复制到 `public/pdfjs/`（已 gitignore），供浏览器端 PDF 阅读器离线加载。中文字体默认读取 `assets/fonts/NotoSansSC-Regular.otf` 与 `NotoSansSC-Bold.otf`，也可用 `LIBREGET_FONT_DIR` 指定字体目录。
 
