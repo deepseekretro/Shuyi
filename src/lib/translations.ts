@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -106,6 +106,7 @@ export interface ChapterRecord {
   sourceFile?: string;
   charCount: number;
   status?: "pending" | "done";
+  revisionSeed?: string;
 }
 
 export interface BookRecord {
@@ -250,11 +251,20 @@ export async function withBookLock<T>(bookId: string, task: () => Promise<T>): P
   }
 }
 
-async function writeJson(filePath: string, data: unknown): Promise<void> {
+async function writeAtomic(filePath: string, content: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), "utf8");
-  await fs.rename(tmpPath, filePath);
+  try {
+    await fs.writeFile(tmpPath, content, "utf8");
+    await fs.rename(tmpPath, filePath);
+  } catch (error) {
+    await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function writeJson(filePath: string, data: unknown): Promise<void> {
+  await writeAtomic(filePath, JSON.stringify(data, null, 2));
 }
 
 async function readBookRecord(id: string): Promise<BookRecord | null> {
@@ -1341,6 +1351,21 @@ export interface GlossaryEntry {
   category?: string;
 }
 
+export interface GlossaryConflict {
+  source: string;
+  current: GlossaryEntry | null;
+}
+
+export class EditConflict extends Error {
+  readonly code = "edit_conflict";
+  readonly details: { currentRevision: string } | { conflicts: GlossaryConflict[] };
+
+  constructor(message: string, details: EditConflict["details"]) {
+    super(message);
+    this.details = details;
+  }
+}
+
 export interface BookGlossary {
   version: 1;
   entries: GlossaryEntry[];
@@ -1353,6 +1378,12 @@ function glossaryPath(bookId: string): string {
 
 function glossaryKey(source: string): string {
   return source.trim().toLowerCase();
+}
+
+function sameGlossaryEntry(a: GlossaryEntry | null, b: GlossaryEntry | null): boolean {
+  return a === b || (a !== null && b !== null &&
+    a.source === b.source && a.target === b.target &&
+    (a.note ?? "") === (b.note ?? "") && (a.category ?? "") === (b.category ?? ""));
 }
 
 async function readBookGlossary(
@@ -1427,6 +1458,8 @@ export interface UpdateBookGlossaryInput {
   entries?: GlossaryInputEntry[];
   remove?: unknown[];
   replace?: boolean;
+  /** Values from getBookGlossary for every touched term; null means a new term. */
+  baseline?: Record<string, GlossaryEntry | null>;
 }
 
 export async function updateBookGlossary(input: UpdateBookGlossaryInput): Promise<{
@@ -1485,6 +1518,40 @@ export async function updateBookGlossary(input: UpdateBookGlossaryInput): Promis
 
     const previous = (await readBookGlossary(bookId)).glossary.entries;
     const replaced = input.replace === true;
+    const previousByKey = new Map(previous.map((entry) => [glossaryKey(entry.source), entry]));
+    if (input.baseline !== undefined) {
+      if (replaced || !input.baseline || typeof input.baseline !== "object" || Array.isArray(input.baseline)) {
+        throw new Error("'baseline' must be a source-to-entry object and cannot be used with replace: true");
+      }
+      const baseline = new Map<string, GlossaryEntry | null>();
+      for (const [source, entry] of Object.entries(input.baseline)) {
+        const key = glossaryKey(source);
+        if (!key || baseline.has(key) || (entry !== null && (
+          typeof entry?.source !== "string" || glossaryKey(entry.source) !== key ||
+          typeof entry.target !== "string" || !entry.target.trim() ||
+          (entry.note !== undefined && typeof entry.note !== "string") ||
+          (entry.category !== undefined && typeof entry.category !== "string")
+        ))) {
+          throw new Error("'baseline' entries must be original glossary entries or null, keyed by source");
+        }
+        baseline.set(key, entry === null ? null : {
+          source: entry.source.trim(), target: entry.target.trim(),
+          note: entry.note?.trim(), category: entry.category?.trim(),
+        });
+      }
+      const conflicts: GlossaryConflict[] = [];
+      for (const key of new Set([...removals, ...upserts.keys()])) {
+        const original = baseline.get(key);
+        if (original === undefined) throw new Error(`'baseline' is missing a value for "${key}"`);
+        const current = previousByKey.get(key) ?? null;
+        if (!sameGlossaryEntry(original, current)) {
+          conflicts.push({ source: current?.source ?? original?.source ?? upserts.get(key)?.source ?? key, current });
+        }
+      }
+      if (conflicts.length) {
+        throw new EditConflict("Glossary terms changed since they were read. Review the conflicting terms before retrying.", { conflicts });
+      }
+    }
     const nextEntries = new Map<string, GlossaryEntry>();
     let added = 0;
     let updated = 0;
@@ -1492,7 +1559,6 @@ export async function updateBookGlossary(input: UpdateBookGlossaryInput): Promis
     let unchanged = 0;
 
     if (replaced) {
-      const previousByKey = new Map(previous.map((entry) => [glossaryKey(entry.source), entry]));
       const nextKeys = new Set<string>();
       for (const entry of upserts.values()) {
         if (removals.has(glossaryKey(entry.source))) continue;
@@ -1502,12 +1568,7 @@ export async function updateBookGlossary(input: UpdateBookGlossaryInput): Promis
         const existing = previousByKey.get(key);
         if (!existing) {
           added += 1;
-        } else if (
-          existing.source === entry.source &&
-          existing.target === entry.target &&
-          (existing.note ?? "") === (entry.note ?? "") &&
-          (existing.category ?? "") === (entry.category ?? "")
-        ) {
+        } else if (sameGlossaryEntry(existing, entry)) {
           unchanged += 1;
         } else {
           updated += 1;
@@ -1517,9 +1578,7 @@ export async function updateBookGlossary(input: UpdateBookGlossaryInput): Promis
         if (!nextKeys.has(key)) removed += 1;
       }
     } else {
-      for (const entry of previous) {
-        nextEntries.set(glossaryKey(entry.source), entry);
-      }
+      for (const [key, entry] of previousByKey) nextEntries.set(key, entry);
       for (const key of removals) {
         if (nextEntries.delete(key)) removed += 1;
       }
@@ -1530,12 +1589,7 @@ export async function updateBookGlossary(input: UpdateBookGlossaryInput): Promis
           added += 1;
           continue;
         }
-        const same =
-          existing.source === entry.source &&
-          existing.target === entry.target &&
-          (existing.note ?? "") === (entry.note ?? "") &&
-          (existing.category ?? "") === (entry.category ?? "");
-        if (same) {
+        if (sameGlossaryEntry(existing, entry)) {
           unchanged += 1;
           continue;
         }
@@ -1980,6 +2034,7 @@ function buildTranslationPrompt(
   );
   lines.push(
     `${step++}. 通过 MCP 工具 save_translation_chapter 逐章保存译文（传 bookId、chapter、title、content）；仅当单章极长、一次提交载荷过大时，改用 save_translation_chapter_chunk 分块保存：按 chunk_index（从 0 开始）顺序提交 content 与 total_chunks（首块需带 title），最后一块到齐后服务端会用相同逻辑合并保存，重发同一块会覆盖，reset:true + chunk_index:0 可重新开始；普通章节不要分块。完成后调用 get_translation_job 检查 pendingChapters 为空、tocTranslationRequired 为 false${imageCount > 0 ? "、pendingImages 为空" : ""}${book.sourceType === "pdf" ? "、translatedPdfFile 已生成" : ""}。`,
+    `${step++}. 避免覆盖其他编辑者的修改：开始编辑前调用 get_translation_chapter，保存时将读到的 currentRevision 作为 expectedRevision；分块保存时每块使用同一 expectedRevision，后续分块带上首块返回的 editId。更新术语表时为每个修改的词条提供 get_glossary 读到的 baseline（新增词条为 null）。若返回 edit_conflict，先查看当前版本并协调修改，再重试。`,
   );
   lines.push(
     `${step++}. 书名原文：${book.title}${book.titleZh && book.titleZh !== book.title ? `；当前中文书名：${book.titleZh}` : ""}${book.author ? `；作者原文：${book.author}${book.authorZh ? `；当前中文作者：${book.authorZh}` : ""}` : ""}。`,
@@ -2070,6 +2125,7 @@ export interface SaveTranslationChapterInput {
   chapter: number | string;
   title?: string;
   content: string;
+  expectedRevision?: string;
 }
 
 function resolveBookChapter(book: BookRecord, rawInput: number | string): ChapterRecord {
@@ -2085,6 +2141,121 @@ function resolveBookChapter(book: BookRecord, rawInput: number | string): Chapte
   return chapter;
 }
 
+export const CHAPTER_HISTORY_LIMIT = 10;
+
+export interface ChapterVersion {
+  revision: string;
+  title: string;
+  content: string | null;
+}
+
+export interface ChapterHistoryEntry {
+  revision: string;
+  title: string;
+  archivedAt: string;
+}
+
+interface ArchivedChapter extends ChapterHistoryEntry {
+  content: string;
+}
+
+function chapterRevision(bookId: string, chapter: ChapterRecord, content: string | null): string {
+  // The seed changes on every edit (including rollback). Include the actual
+  // title and Markdown so legacy and partially completed writes are detectable.
+  return createHash("sha256").update(JSON.stringify([
+    bookId, chapter.id, chapter.revisionSeed, chapter.title, chapter.status, content,
+  ])).digest("hex");
+}
+
+async function readChapterVersion(bookId: string, chapter: ChapterRecord): Promise<ChapterVersion> {
+  const content = await fs.readFile(path.join(bookDir(bookId), chapter.file), "utf8").catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  return { revision: chapterRevision(bookId, chapter, content), title: chapter.title, content };
+}
+
+function chapterHistoryPath(bookId: string, chapterId: string): string {
+  return path.join(bookDir(bookId), "chapter-history", `${encodeURIComponent(chapterId)}.json`);
+}
+
+async function readChapterHistory(bookId: string, chapterId: string, currentRevision: string): Promise<ArchivedChapter[]> {
+  const raw = await fs.readFile(chapterHistoryPath(bookId, chapterId), "utf8").catch((error) => {
+    if (error.code === "ENOENT") return "[]";
+    throw error;
+  });
+  const versions = JSON.parse(raw) as ArchivedChapter[];
+  // A snapshot is written before the replacement; a failed replacement can
+  // leave the still-current version here. Do not present it as history.
+  return versions.filter((version) => version.revision !== currentRevision).slice(0, CHAPTER_HISTORY_LIMIT);
+}
+
+async function archiveChapter(bookId: string, chapterId: string, current: ChapterVersion): Promise<void> {
+  if (!current.content?.trim()) return;
+  const history = await readChapterHistory(bookId, chapterId, current.revision);
+  const snapshot = { ...current, content: current.content, archivedAt: new Date().toISOString() };
+  // Keep an extra slot on disk so an interrupted replacement doesn't reduce
+  // the number of previously available versions.
+  await writeJson(chapterHistoryPath(bookId, chapterId), [snapshot, ...history]);
+}
+
+function checkChapterRevision(current: ChapterVersion, expectedRevision?: string): void {
+  if (expectedRevision === undefined) return;
+  if (typeof expectedRevision !== "string" || !expectedRevision.trim()) {
+    throw new Error("'expectedRevision' must be a non-empty string");
+  }
+  if (expectedRevision !== current.revision) {
+    throw new EditConflict("Chapter changed since it was read. Read the current version and review the changes before retrying.", {
+      currentRevision: current.revision,
+    });
+  }
+}
+
+export async function getTranslationChapter(bookIdInput: string, chapterInput: number | string, revision?: string) {
+  const bookId = validateBookId(bookIdInput);
+  return withBookLock(bookId, async () => {
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+    const chapter = resolveBookChapter(book, chapterInput);
+    const current = await readChapterVersion(bookId, chapter);
+    const versions = await readChapterHistory(bookId, chapter.id, current.revision);
+    const version = revision === undefined || revision === current.revision
+      ? current
+      : versions.find((item) => item.revision === revision);
+    if (!version) throw new Error("Chapter revision not found");
+    return {
+      bookId,
+      chapterId: chapter.id,
+      currentRevision: current.revision,
+      version,
+      history: versions.map(({ revision, title, archivedAt }): ChapterHistoryEntry => ({ revision, title, archivedAt })),
+    };
+  });
+}
+
+export async function rollbackTranslationChapter(input: {
+  bookId: string;
+  chapter: number | string;
+  revision: string;
+  expectedRevision: string;
+}) {
+  const bookId = validateBookId(input.bookId);
+  if (typeof input.expectedRevision !== "string" || !input.expectedRevision.trim()) {
+    throw new Error("'expectedRevision' must be a non-empty string");
+  }
+  return withBookLock(bookId, async () => {
+    const book = await readBookRecord(bookId);
+    if (!book) throw new Error("Book not found");
+    const chapter = resolveBookChapter(book, input.chapter);
+    const current = await readChapterVersion(bookId, chapter);
+    checkChapterRevision(current, input.expectedRevision);
+    const versions = await readChapterHistory(bookId, chapter.id, current.revision);
+    const version = versions.find((item) => item.revision === input.revision);
+    if (!version) throw new Error("Chapter revision not found");
+    return saveTranslationChapterUnlocked({ ...input, title: version.title, content: version.content }, bookId, true);
+  });
+}
+
 function partialChapterPath(bookId: string, chapterId: string): string {
   return path.join(bookDir(bookId), "partials", `${chapterId}.json`);
 }
@@ -2096,6 +2267,8 @@ interface PartialChapterState {
   totalChunks: number;
   chunks: Record<string, string>;
   updatedAt: string;
+  expectedRevision?: string;
+  editId?: string;
 }
 
 async function readPartialChapterState(
@@ -2126,15 +2299,24 @@ async function readPartialChapterState(
       totalChunks,
       chunks,
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+      expectedRevision: parsed.expectedRevision,
+      editId: parsed.editId,
     };
   } catch {
     return null;
   }
 }
 
+interface SaveTranslationChapterResult {
+  book: BookRecord;
+  chapter: ChapterRecord;
+  revision: string;
+  nextBatch: number[];
+}
+
 export async function saveTranslationChapter(
   input: SaveTranslationChapterInput,
-): Promise<{ book: BookRecord; chapter: ChapterRecord; nextBatch: number[] }> {
+): Promise<SaveTranslationChapterResult> {
   const bookId = validateBookId(String(input.bookId || "").trim());
   return withBookLock(bookId, () => saveTranslationChapterUnlocked(input, bookId));
 }
@@ -2142,12 +2324,15 @@ export async function saveTranslationChapter(
 async function saveTranslationChapterUnlocked(
   input: SaveTranslationChapterInput,
   bookId: string,
-): Promise<{ book: BookRecord; chapter: ChapterRecord; nextBatch: number[] }> {
+  restoring = false,
+): Promise<SaveTranslationChapterResult> {
   if (cancelledBookIds.has(bookId)) throw new Error("Book was deleted");
   const book = await readBookRecord(bookId);
   if (!book) throw new Error("Book not found");
 
   const chapter = resolveBookChapter(book, input.chapter);
+  const current = await readChapterVersion(bookId, chapter);
+  checkChapterRevision(current, input.expectedRevision);
 
   const content = String(input.content ?? "").trim();
   if (!content) throw new Error("'content' is required");
@@ -2156,7 +2341,6 @@ async function saveTranslationChapterUnlocked(
   const title = providedTitle || firstHeading || chapter.title;
 
   const targetDir = bookDir(bookId);
-  await fs.mkdir(path.join(targetDir, "chapters"), { recursive: true });
   let finalContent = content;
   try {
     const sourceContent = await fs.readFile(
@@ -2168,15 +2352,19 @@ async function saveTranslationChapterUnlocked(
     // Source file may be missing for legacy books; keep the translation as-is.
   }
   const markdown = finalContent.endsWith("\n") ? finalContent : `${finalContent}\n`;
-  await fs.writeFile(path.join(targetDir, chapter.file), markdown, "utf8");
-  // A full-chapter save supersedes any in-progress chunked save for this chapter.
-  await fs.rm(partialChapterPath(bookId, chapter.id), { force: true }).catch(() => undefined);
-
+  const wasTranslated = chapter.status === "done";
+  const changed = !wasTranslated || current.title !== title || current.content !== markdown;
+  if (changed || restoring) {
+    await archiveChapter(bookId, chapter.id, current);
+    chapter.revisionSeed = randomUUID();
+  }
+  if (current.content !== markdown) await writeAtomic(path.join(targetDir, chapter.file), markdown);
   chapter.title = title;
   chapter.status = "done";
   chapter.charCount = finalContent
     .replace(/[#>*`\-\[\]()!]/g, "")
     .replace(/\s+/g, "").length;
+  const revision = chapterRevision(bookId, chapter, markdown);
 
   book.translatedDocuments = book.chapters.filter((c) => c.status === "done").length;
   const total = book.chapters.length || 1;
@@ -2218,6 +2406,7 @@ async function saveTranslationChapterUnlocked(
     book.currentBatch = [];
     await writeTocAndReadme(book);
     await writeJson(path.join(targetDir, "book.json"), book);
+    await fs.rm(partialChapterPath(bookId, chapter.id), { force: true }).catch(() => undefined);
     await notifyWebhook("book.translated", {
       bookId: book.id,
       uploadId: book.uploadId,
@@ -2237,7 +2426,7 @@ async function saveTranslationChapterUnlocked(
       mcpEndpoint: "/api/mcp",
       translationMode: "model",
     }).catch((error) => console.error("[webhook] book.translated", error));
-    return { book, chapter, nextBatch: [] };
+    return { book, chapter, revision, nextBatch: [] };
   }
 
   book.status = "translating";
@@ -2254,7 +2443,9 @@ async function saveTranslationChapterUnlocked(
     nextBatch = pickBatch(book);
     book.currentBatch = nextBatch;
   }
+  if (wasTranslated && changed) await writeTocAndReadme(book);
   await writeJson(path.join(targetDir, "book.json"), book);
+  await fs.rm(partialChapterPath(bookId, chapter.id), { force: true }).catch(() => undefined);
 
   if (nextBatch.length > 0 && dispatchBatches) {
     const notified = await notifyTranslationBatch(book, nextBatch).catch((error) => {
@@ -2270,17 +2461,14 @@ async function saveTranslationChapterUnlocked(
       );
     }
   }
-  return { book, chapter, nextBatch };
+  return { book, chapter, revision, nextBatch };
 }
 
-export interface SaveTranslationChapterChunkInput {
-  bookId: string;
-  chapter: number | string;
-  title?: string;
+export interface SaveTranslationChapterChunkInput extends SaveTranslationChapterInput {
   chunkIndex: number;
   totalChunks: number;
-  content: string;
   reset?: boolean;
+  editId?: string;
 }
 
 export interface SaveTranslationChapterChunkResult {
@@ -2294,6 +2482,8 @@ export interface SaveTranslationChapterChunkResult {
   receivedChunkIndexes: number[];
   nextChunkIndex: number | null;
   completed: boolean;
+  editId?: string;
+  revision?: string;
   book?: BookRecord;
   chapter?: ChapterRecord;
   nextBatch?: number[];
@@ -2336,13 +2526,21 @@ async function saveTranslationChapterChunkUnlocked(
 
   const providedTitle = typeof input.title === "string" ? input.title.trim() : "";
   let state = await readPartialChapterState(bookId, chapter.id);
+  if (input.expectedRevision !== undefined) {
+    checkChapterRevision(await readChapterVersion(bookId, chapter), input.expectedRevision);
+  }
+  if (input.editId !== undefined && (typeof input.editId !== "string" || !input.editId.trim() || input.expectedRevision === undefined)) {
+    throw new Error("'editId' must be a non-empty string used with 'expectedRevision'");
+  }
   if (input.reset === true) {
     if (chunkIndex !== 0) {
       throw new Error("'reset: true' must be used with chunk_index 0");
     }
     state = null;
+  } else if (state && (state.expectedRevision !== input.expectedRevision || state.editId !== input.editId)) {
+    throw new Error("Another chunked edit is in progress; use its 'expectedRevision' and 'editId', or explicitly restart with reset: true and chunk_index 0");
   } else if (state && state.totalChunks !== totalChunks) {
-    if (chunkIndex === 0) {
+    if (chunkIndex === 0 && input.expectedRevision === undefined) {
       state = null;
     } else {
       throw new Error(
@@ -2395,6 +2593,8 @@ async function saveTranslationChapterChunkUnlocked(
     totalChunks,
     chunks,
     updatedAt: new Date().toISOString(),
+    expectedRevision: input.expectedRevision,
+    editId: input.expectedRevision !== undefined ? state?.editId ?? input.editId ?? randomUUID() : undefined,
   };
   await writeJson(partialChapterPath(bookId, chapter.id), nextState);
 
@@ -2410,15 +2610,15 @@ async function saveTranslationChapterChunkUnlocked(
       receivedChunkIndexes,
       nextChunkIndex,
       completed: false,
+      editId: nextState.editId,
     };
   }
 
   const content = Array.from({ length: totalChunks }, (_, i) => chunks[String(i)] ?? "").join("");
   const result = await saveTranslationChapterUnlocked(
-    { bookId, chapter: chapter.id, title, content },
+    { bookId, chapter: chapter.id, title, content, expectedRevision: nextState.expectedRevision },
     bookId,
   );
-  await fs.rm(partialChapterPath(bookId, chapter.id), { force: true }).catch(() => undefined);
   return {
     bookId,
     chapterId: result.chapter.id,
@@ -2430,6 +2630,7 @@ async function saveTranslationChapterChunkUnlocked(
     receivedChunkIndexes,
     nextChunkIndex: null,
     completed: true,
+    revision: result.revision,
     book: result.book,
     chapter: result.chapter,
     nextBatch: result.nextBatch,
@@ -4896,23 +5097,21 @@ export async function updateBookTitles(
     if (authorZh) book.authorZh = authorZh;
 
     const titles = Array.isArray(input.titles) ? input.titles : [];
-    let updated = 0;
+    const chapterTitles = new Map<ChapterRecord, string>();
     for (const item of titles) {
       const rawChapter = String(item?.chapter ?? "").trim();
       const title = String(item?.title ?? "").trim();
       if (!rawChapter || !title) continue;
-      const numeric = Number(rawChapter);
-      const chapter = Number.isFinite(numeric)
-        ? book.chapters.find(
-            (c) => c.index === numeric || c.id === rawChapter.padStart(4, "0"),
-          )
-        : book.chapters.find((c) => c.id === rawChapter);
-      if (!chapter) throw new Error(`Chapter not found: ${rawChapter}`);
+      chapterTitles.set(resolveBookChapter(book, rawChapter), title);
+    }
+    for (const [chapter, title] of chapterTitles) {
+      if (chapter.title === title) continue;
+      await archiveChapter(bookId, chapter.id, await readChapterVersion(bookId, chapter));
       chapter.title = title;
-      updated += 1;
+      chapter.revisionSeed = randomUUID();
     }
 
-    if (!titleZh && !authorZh && updated === 0) {
+    if (!titleZh && !authorZh && chapterTitles.size === 0) {
       throw new Error("Provide 'titleZh', 'authorZh' and/or 'titles' to update");
     }
 

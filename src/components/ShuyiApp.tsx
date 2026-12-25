@@ -54,12 +54,16 @@ import PdfReader, {
   type PdfReaderHandle,
   type PdfVariant,
 } from "@/components/PdfReader";
+import { ChapterEditor } from "@/components/ChapterEditor";
+import { Button } from "@/components/ui/button";
 import { CodeBlock } from "@/components/ui/code-block";
 import { HaloBadge } from "@/components/ui/halo-badge";
 import { HaloButton } from "@/components/ui/halo-button";
 import { HaloProgress } from "@/components/ui/halo-progress";
 import { PolishedToaster, showPolishedToast } from "@/components/ui/halo-toast";
 import { cn } from "@/lib/utils";
+import { api, ApiError } from "@/lib/client-api";
+import type { GlossaryConflict, GlossaryEntry } from "@/lib/translations";
 import {
   createUploadMeter,
   filterTocChapters,
@@ -215,25 +219,6 @@ const PROGRESS_MINIMIZED_STORAGE_KEY = "libreget-progress-minimized";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-async function api<T>(url: string, init?: RequestInit): Promise<T> {
-  const isFormData =
-    typeof FormData !== "undefined" && init?.body instanceof FormData;
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      ...(isFormData ? {} : { "Content-Type": "application/json" }),
-      ...(init?.headers ?? {}),
-    },
-  });
-  const data = (await res.json().catch(() => null)) as
-    | (T & { ok?: boolean; error?: string })
-    | null;
-  if (!res.ok || !data || data.ok === false) {
-    throw new Error(data?.error ?? `请求失败（HTTP ${res.status}）`);
-  }
-  return data as T;
 }
 
 function uploadWithProgress<T>(
@@ -857,13 +842,6 @@ function BookToc({
 /* Glossary dialog                                                     */
 /* ------------------------------------------------------------------ */
 
-interface GlossaryEntry {
-  source: string;
-  target: string;
-  note?: string;
-  category?: string;
-}
-
 interface GlossaryPayload {
   bookId: string;
   path: string;
@@ -898,6 +876,10 @@ function toGlossaryDrafts(entries: GlossaryEntry[]): GlossaryDraftEntry[] {
   }));
 }
 
+function glossaryDraftKey(source: string): string {
+  return source.trim().toLowerCase();
+}
+
 function glossarySignature(
   entries: Array<{ source: string; target: string; note?: string; category?: string }>,
 ): string {
@@ -907,7 +889,7 @@ function glossarySignature(
       (entry.target ?? "").trim(),
       (entry.note ?? "").trim(),
       (entry.category ?? "").trim(),
-    ]),
+    ]).sort(([a], [b]) => a.localeCompare(b)),
   );
 }
 
@@ -923,7 +905,8 @@ function GlossaryDialog({
   onCountChange: (bookId: string, count: number) => void;
 }) {
   const [entries, setEntries] = useState<GlossaryDraftEntry[]>([]);
-  const [savedSignature, setSavedSignature] = useState("[]");
+  const [savedEntries, setSavedEntries] = useState<GlossaryEntry[]>([]);
+  const [conflicts, setConflicts] = useState<GlossaryConflict[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -931,7 +914,10 @@ function GlossaryDialog({
   const [notice, setNotice] = useState<string | null>(null);
   const listEndRef = useRef<HTMLDivElement | null>(null);
 
-  const dirty = loaded && glossarySignature(entries) !== savedSignature;
+  const dirty = loaded && glossarySignature(entries) !== glossarySignature(savedEntries);
+  const close = useCallback(() => {
+    if (!saving && (!dirty || window.confirm("放弃未保存的术语表修改？"))) onClose();
+  }, [dirty, onClose, saving]);
 
   const fetchGlossary = useCallback(
     async (signal?: AbortSignal) => {
@@ -940,11 +926,12 @@ function GlossaryDialog({
       try {
         const data = await api<{ ok: true; glossary: GlossaryPayload }>(
           `/api/books/${encodeURIComponent(bookId)}/glossary`,
-          { signal },
+          { signal, cache: "no-store" },
         );
         const nextEntries = data.glossary.entries ?? [];
         setEntries(toGlossaryDrafts(nextEntries));
-        setSavedSignature(glossarySignature(nextEntries));
+        setSavedEntries(nextEntries);
+        setConflicts([]);
         setLoaded(true);
         onCountChange(bookId, data.glossary.count ?? nextEntries.length);
       } catch (err) {
@@ -967,11 +954,11 @@ function GlossaryDialog({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
-      if (!saving) onClose();
+      close();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, saving]);
+  }, [close]);
 
   const addEntry = () => {
     if (saving || loading) return;
@@ -1010,7 +997,7 @@ function GlossaryDialog({
   };
 
   const save = async () => {
-    if (saving || loading || !loaded) return;
+    if (saving || loading || !loaded || conflicts.length) return;
     setError(null);
     setNotice(null);
     const cleaned: GlossaryEntry[] = [];
@@ -1030,7 +1017,7 @@ function GlossaryDialog({
         setError(`第 ${i + 1} 条术语「${source}」缺少中文译名`);
         return;
       }
-      const key = source.toLowerCase();
+      const key = glossaryDraftKey(source);
       if (seen.has(key)) {
         setError(`原文术语「${source}」重复出现，请合并为一条`);
         return;
@@ -1043,18 +1030,31 @@ function GlossaryDialog({
         ...(category ? { category } : {}),
       });
     }
+    const originals = new Map(savedEntries.map((entry) => [glossaryDraftKey(entry.source), entry]));
+    const changed = cleaned.filter((entry) => {
+      const original = originals.get(glossaryDraftKey(entry.source));
+      return !original || glossarySignature([entry]) !== glossarySignature([original]);
+    });
+    const remove = savedEntries.filter((entry) => !seen.has(glossaryDraftKey(entry.source))).map((entry) => entry.source);
+    if (!changed.length && !remove.length) {
+      setEntries(toGlossaryDrafts(savedEntries));
+      return;
+    }
+    const baseline = Object.fromEntries([...changed.map((entry) => entry.source), ...remove].map((source) => [
+      source, originals.get(glossaryDraftKey(source)) ?? null,
+    ]));
     setSaving(true);
     try {
       const data = await api<{ ok: true; glossary: GlossaryPayload }>(
         `/api/books/${encodeURIComponent(bookId)}/glossary`,
         {
           method: "PUT",
-          body: JSON.stringify({ entries: cleaned, replace: true }),
+          body: JSON.stringify({ entries: changed, remove, baseline }),
         },
       );
       const nextEntries = data.glossary.entries ?? [];
       setEntries(toGlossaryDrafts(nextEntries));
-      setSavedSignature(glossarySignature(nextEntries));
+      setSavedEntries(nextEntries);
       onCountChange(bookId, data.glossary.count ?? nextEntries.length);
       setNotice(`已保存，共 ${data.glossary.count ?? nextEntries.length} 条术语`);
       showPolishedToast({
@@ -1063,14 +1063,25 @@ function GlossaryDialog({
         rimVariant: "success",
       });
     } catch (err) {
-      setError(errorMessage(err));
+      if (err instanceof ApiError && err.status === 409) {
+        const detail = err.data as { conflicts: GlossaryConflict[] };
+        setConflicts(detail.conflicts);
+      } else {
+        setError(errorMessage(err));
+      }
     } finally {
       setSaving(false);
     }
   };
 
-  const close = () => {
-    if (!saving) onClose();
+  const resolveConflict = ({ source, current }: GlossaryConflict, useCurrent: boolean) => {
+    const key = glossaryDraftKey(source);
+    const keepOtherEntries = (entry: GlossaryEntry) => glossaryDraftKey(entry.source) !== key;
+    setSavedEntries((previous) => [...previous.filter(keepOtherEntries), ...(current ? [current] : [])]);
+    if (useCurrent) {
+      setEntries((previous) => [...previous.filter(keepOtherEntries), ...toGlossaryDrafts(current ? [current] : [])]);
+    }
+    setConflicts((previous) => previous.filter((item) => glossaryDraftKey(item.source) !== key));
   };
 
   return (
@@ -1154,6 +1165,22 @@ function GlossaryDialog({
             </div>
           ) : (
             <div className="space-y-2">
+              {conflicts.length ? (
+                <section className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+                  <p role="alert">这些术语已被其他编辑者修改。草稿已保留；请逐条处理冲突后再保存。</p>
+                  {conflicts.map((conflict) => (
+                    <div key={conflict.source} className="flex flex-wrap items-center gap-2 border-t border-amber-200 pt-2">
+                      <p className="min-w-0 flex-1 break-words">
+                        <strong>{conflict.source}</strong> · 当前：{conflict.current
+                          ? [conflict.current.target, conflict.current.category, conflict.current.note].filter(Boolean).join(" · ")
+                          : "已删除"}
+                      </p>
+                      <Button type="button" size="xs" variant="outline" disabled={loading} onClick={() => resolveConflict(conflict, true)}>采用当前版本</Button>
+                      <Button type="button" size="xs" variant="outline" disabled={loading} onClick={() => resolveConflict(conflict, false)}>保留我的修改</Button>
+                    </div>
+                  ))}
+                </section>
+              ) : null}
               {error ? (
                 <div className="flex items-start gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
                   <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
@@ -1300,7 +1327,7 @@ function GlossaryDialog({
             <button
               type="button"
               onClick={() => void save()}
-              aria-disabled={saving || loading || !loaded || !dirty || undefined}
+              aria-disabled={saving || loading || !loaded || !dirty || conflicts.length > 0 || undefined}
               className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-emerald-600 bg-emerald-600 px-4 text-xs font-medium text-white transition-colors hover:border-emerald-700 hover:bg-emerald-700 aria-disabled:cursor-not-allowed aria-disabled:border-border aria-disabled:bg-muted/50 aria-disabled:text-muted-foreground"
             >
               {saving ? (
@@ -1349,6 +1376,7 @@ export default function ShuyiApp() {
   const [mobileTocOpen, setMobileTocOpen] = useState(false);
   const [glossaryBookId, setGlossaryBookId] = useState<string | null>(null);
   const [glossaryCounts, setGlossaryCounts] = useState<Record<string, number>>({});
+  const [chapterEdit, setChapterEdit] = useState<{ bookId: string; chapterId: string; path: string } | null>(null);
   const [origin, setOrigin] = useState("");
   const [copiedMcp, setCopiedMcp] = useState(false);
   const uploadInputRef = useRef<HTMLInputElement>(null);
@@ -2504,7 +2532,7 @@ export default function ShuyiApp() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (uploadDialogOpen || mcpDialogOpen || helpOpen) return;
+      if (uploadDialogOpen || mcpDialogOpen || helpOpen || chapterEdit || glossaryBookId) return;
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -2570,6 +2598,8 @@ export default function ShuyiApp() {
     uploadDialogOpen,
     mcpDialogOpen,
     helpOpen,
+    chapterEdit,
+    glossaryBookId,
     readerOpen,
     readerFullscreen,
     activeFile,
@@ -3917,6 +3947,11 @@ export default function ShuyiApp() {
                     <ExternalLink className="size-3" />
                     原文
                   </a>
+                  {activeFile.chapterId && activeFile.path.startsWith(`/library/${activeFile.bookId}/chapters/`) ? (
+                    <Button type="button" size="sm" variant="outline" onClick={() => setChapterEdit({
+                      bookId: activeFile.bookId, chapterId: activeFile.chapterId!, path: activeFile.path,
+                    })}>编辑章节</Button>
+                  ) : null}
                 </>
               ) : null}
               {activeBook ? (
@@ -4711,6 +4746,18 @@ export default function ShuyiApp() {
         </div>
       ) : null}
 
+      {chapterEdit ? (
+        <ChapterEditor
+          bookId={chapterEdit.bookId}
+          chapterId={chapterEdit.chapterId}
+          onClose={() => setChapterEdit(null)}
+          onSaved={() => {
+            setChapterEdit(null);
+            void openVfsFile(chapterEdit.path);
+            void refreshBooks(true);
+          }}
+        />
+      ) : null}
       {/* Glossary dialog */}
       {glossaryBookId ? (
         <GlossaryDialog
