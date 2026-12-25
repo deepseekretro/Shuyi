@@ -31,6 +31,8 @@ import {
 } from "@/lib/uploads";
 import { isWebhookConfigured, notifyWebhook } from "@/lib/webhook";
 import { extractZipToDirectory } from "@/lib/unzip";
+import { readTextFileWithin, resolveRegularFileWithin } from "@/lib/archive-files";
+import { chapterRelativePath } from "@/lib/book-chapters";
 import {
   AUDIT_LIST_LIMIT,
   CLAIM_DEFAULT_COUNT,
@@ -384,25 +386,26 @@ export async function ensureBookCover(
     if (!book) return null;
     if (book.coverFile) {
       try {
-        const data = await fs.readFile(path.join(bookDir(bookId), book.coverFile));
-        return {
-          data,
-          mime:
-            book.coverMime ||
-            IMAGE_MIME_BY_EXT[path.extname(book.coverFile).toLowerCase()] ||
-            "image/jpeg",
-        };
+        const file = await resolveRegularFileWithin(bookDir(bookId), book.coverFile);
+        if (file) {
+          return {
+            data: await fs.readFile(file.absolute),
+            mime: book.coverMime || IMAGE_MIME_BY_EXT[path.extname(book.coverFile).toLowerCase()] || "image/jpeg",
+          };
+        }
       } catch {
         // Regenerate below if the cached cover file is missing.
       }
     }
     for (const candidate of ["cover.jpg", "cover.jpeg", "cover.png", "cover.webp", "cover.gif"]) {
       try {
-        const data = await fs.readFile(path.join(bookDir(bookId), candidate));
-        return {
-          data,
-          mime: IMAGE_MIME_BY_EXT[path.extname(candidate).toLowerCase()] || "image/jpeg",
-        };
+        const file = await resolveRegularFileWithin(bookDir(bookId), candidate);
+        if (file) {
+          return {
+            data: await fs.readFile(file.absolute),
+            mime: IMAGE_MIME_BY_EXT[path.extname(candidate).toLowerCase()] || "image/jpeg",
+          };
+        }
       } catch {
         // Try the next cached cover file name.
       }
@@ -3911,7 +3914,7 @@ export async function getBookImage(
   };
 }
 
-function detectImageMime(data: Buffer): string | null {
+export function detectImageMime(data: Buffer): string | null {
   if (data.length >= 8 && data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
     return "image/png";
   }
@@ -6053,7 +6056,9 @@ export async function readVfsFile(inputPath: string): Promise<{
     const chapterId = match[1].padStart(4, "0");
     const chapter = book.chapters.find((c) => c.id === chapterId);
     if (!chapter) throw new Error("Chapter not found");
-    const content = await fs.readFile(path.join(bookDir(bookId), chapter.file), "utf8");
+    const relative = chapterRelativePath(chapter, "chapters");
+    const content = relative ? await readTextFileWithin(bookDir(bookId), relative) : null;
+    if (content === null) throw new Error("Chapter not found");
     return {
       path: vfsPath,
       name: `${chapter.id}.md`,

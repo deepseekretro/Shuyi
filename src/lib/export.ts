@@ -5,20 +5,19 @@ import {
   TRANSLATIONS_DIR,
   validateBookId,
   type BookRecord,
-  type ChapterRecord,
 } from "@/lib/translations";
+import { chapterRelativePath, chaptersInReadingOrder, readTranslatedChapter } from "@/lib/book-chapters";
 import { ZipWriter } from "@/lib/zip";
 import {
   createTempArchiveDir,
   listRegularFilesInDir,
-  normalizeRelativePath,
   readTextFileWithin,
   resolveRegularFileWithin,
   safeDownloadName,
   type PreparedArchive,
 } from "@/lib/archive-files";
 
-export type BookExportFormat = "md" | "json" | "zip";
+export type BookExportFormat = "md" | "json" | "zip" | "epub";
 
 export type BookExportErrorCode =
   | "INVALID_BOOK_ID"
@@ -48,9 +47,10 @@ export function normalizeExportFormat(input: unknown): BookExportFormat {
   if (!value || value === "md" || value === "markdown") return "md";
   if (value === "json") return "json";
   if (value === "zip") return "zip";
+  if (value === "epub") return "epub";
   throw new BookExportError(
     "INVALID_FORMAT",
-    `Unsupported export format: ${value}. Use md, json or zip.`,
+    `不支持该导出格式，请使用 md、json、zip 或 epub。`,
   );
 }
 
@@ -60,11 +60,11 @@ export async function getExportableBook(bookIdInput: string): Promise<BookRecord
   try {
     bookId = validateBookId(String(bookIdInput ?? "").trim());
   } catch {
-    throw new BookExportError("INVALID_BOOK_ID", "Invalid book id");
+    throw new BookExportError("INVALID_BOOK_ID", "书籍编号无效。");
   }
   const book = await getBook(bookId);
   if (!book) {
-    throw new BookExportError("BOOK_NOT_FOUND", "Book not found");
+    throw new BookExportError("BOOK_NOT_FOUND", "未找到书籍。");
   }
   const preprocessing =
     book.preprocess &&
@@ -73,11 +73,11 @@ export async function getExportableBook(bookIdInput: string): Promise<BookRecord
   if (preprocessing) {
     throw new BookExportError(
       "BOOK_NOT_READY",
-      `Book is still being preprocessed (${book.preprocess?.stage}); try again later`,
+      "书籍仍在解析中，请稍后重试。",
     );
   }
   if (!book.chapters || book.chapters.length === 0) {
-    throw new BookExportError("BOOK_NOT_READY", "Book has no chapters to export yet");
+    throw new BookExportError("BOOK_NOT_READY", "书籍尚无可导出的章节。");
   }
   return book;
 }
@@ -183,20 +183,6 @@ export interface BookExportData {
   readingProgress?: Record<string, unknown>;
 }
 
-function chapterRelativePath(
-  chapter: ChapterRecord,
-  kind: "chapters" | "source",
-): string | null {
-  const raw =
-    kind === "chapters"
-      ? chapter.file || `chapters/${chapter.id}.md`
-      : chapter.sourceFile || `source/${chapter.id}.md`;
-  const normalized = normalizeRelativePath(raw);
-  if (normalized && normalized.startsWith(`${kind}/`)) return normalized;
-  if (/^[a-zA-Z0-9_-]+$/.test(chapter.id)) return `${kind}/${chapter.id}.md`;
-  return null;
-}
-
 async function readJsonFileWithin(
   bookDir: string,
   relativePath: string,
@@ -214,18 +200,13 @@ async function readJsonFileWithin(
 export async function loadBookExportData(bookIdInput: string): Promise<BookExportData> {
   const book = await getExportableBook(bookIdInput);
   const bookDir = path.join(TRANSLATIONS_DIR, book.id);
-  const sortedChapters = [...(book.chapters ?? [])].sort(
-    (a, b) => a.index - b.index || a.id.localeCompare(b.id),
-  );
+  const sortedChapters = chaptersInReadingOrder(book.chapters ?? []);
 
   const chapters: BookExportChapter[] = [];
   for (const chapter of sortedChapters) {
     const filePath = chapterRelativePath(chapter, "chapters");
-    const raw = filePath ? await readTextFileWithin(bookDir, filePath) : null;
-    const content = raw
-      ? raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").replace(/\s+$/, "")
-      : null;
-    const translated = Boolean(content && content.trim());
+    const content = await readTranslatedChapter(bookDir, chapter);
+    const translated = Boolean(content);
     chapters.push({
       index: chapter.index,
       id: chapter.id,
@@ -256,7 +237,7 @@ export async function loadBookExportData(bookIdInput: string): Promise<BookExpor
   };
 }
 
-function stripLeadingChapterHeading(content: string, title: string): string {
+export function stripLeadingChapterHeading(content: string, title: string): string {
   const lines = content.replace(/\r\n?/g, "\n").split("\n");
   let first = 0;
   while (first < lines.length && !lines[first].trim()) first += 1;
@@ -544,6 +525,11 @@ export async function describeBookExport(
         url: urlFor("zip"),
         relativeUrl: `${relativeBase}?format=zip`,
         contentType: "application/zip",
+      },
+      epub: {
+        url: urlFor("epub"),
+        relativeUrl: `${relativeBase}?format=epub`,
+        contentType: "application/epub+zip",
       },
     },
   };

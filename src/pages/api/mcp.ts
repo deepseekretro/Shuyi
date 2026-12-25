@@ -53,7 +53,7 @@ import {
   type GlossaryEntry,
   type GlossaryInputEntry,
 } from "@/lib/translations";
-import { describeBookExport } from "@/lib/export";
+import { describeBookExport, normalizeExportFormat } from "@/lib/export";
 import { describeBackup } from "@/lib/backup";
 import {
   normalizeRestoreConflict,
@@ -1027,7 +1027,7 @@ const TOOLS = [
   {
     name: "export_book",
     description:
-      "Get export metadata and download URLs for a translated book: merged Markdown (?format=md), structured JSON (?format=json) and a portable ZIP bundle (?format=zip, including chapters, source, images, translated.pdf, glossary and reading progress when present). Download the URLs over HTTP; no file content is returned over MCP.",
+      "Get export metadata and download URLs for a translated book: merged Markdown (?format=md), structured JSON (?format=json), a portable ZIP bundle (?format=zip), and an EPUB 3 ebook containing readable translated chapters and illustrations (?format=epub). Download the URLs over HTTP; no file content is returned over MCP.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1037,8 +1037,8 @@ const TOOLS = [
         },
         format: {
           type: "string",
-          enum: ["md", "json", "zip"],
-          description: "Optional preferred format to highlight in the response (all three URLs are always returned).",
+          enum: ["md", "json", "zip", "epub"],
+          description: "Optional preferred format to highlight in the response (all four URLs are always returned).",
         },
       },
       required: ["bookId"],
@@ -2083,11 +2083,8 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
     case "export_book": {
       const bookId = String(args.bookId ?? "").trim();
       if (!bookId) return textContent("Error: 'bookId' is required", true);
-      const rawFormat = typeof args.format === "string" ? args.format.trim().toLowerCase() : "";
-      const selected = rawFormat === "markdown" ? "md" : rawFormat || undefined;
-      if (selected && selected !== "md" && selected !== "json" && selected !== "zip") {
-        return textContent("Error: unsupported format; use md, json or zip", true);
-      }
+      const rawFormat = typeof args.format === "string" ? args.format.trim() : "";
+      const selected = rawFormat ? normalizeExportFormat(rawFormat) : undefined;
       const info = await describeBookExport(bookId, publicBaseUrl(request));
       return textContent(
         JSON.stringify(
@@ -2188,7 +2185,7 @@ async function handleRpc(message: any, request: Request): Promise<unknown | null
         "Start illustration work for a translation job only when illustrations.shouldProcess is true. Follow the job prompt: claim_book_images leases pending images, get_book_image sends them to a multimodal model without OCR, and save_book_images or save_book_image submits rebuilt, captioned or individually skipped images. Use get_image_workflow and audit_book_images for progress, release_book_images for unfinished leases, and restore_book_images to roll back accidental changes. Direct image tools also remain available for explicit image management.",
         "Use update_translation_titles to save Chinese book/author/chapter titles. For PDF books, keep source paragraph/heading order and counts for layout-preserving PDF rebuilds, use get_pdf_chapter_blocks to check block counts or save_pdf_page_translation to translate specific blocks.",
         "Use verify_translation for end-to-end verification. Pending images fail unless text-only was explicitly selected. Use require_image_completion: true to always require image completion; strict: true makes content-quality warnings fail too. Image placeholders are checked in either scope.",
-        "Use export_book for Markdown/JSON/ZIP download URLs and create_backup for a full workspace backup ZIP URL. For restore_backup, upload the ZIP first and pass uploadId and conflict: 'skip' (default) or 'overwrite'. The HTTP equivalents are POST /api/upload (multipart or JSON) and POST /api/backup/restore (multipart, raw ZIP, or JSON with uploadId and conflict).",
+        "Use export_book for Markdown/JSON/ZIP/EPUB download URLs and create_backup for a full workspace backup ZIP URL. For restore_backup, upload the ZIP first and pass uploadId and conflict: 'skip' (default) or 'overwrite'. The HTTP equivalents are POST /api/upload (multipart or JSON) and POST /api/backup/restore (multipart, raw ZIP, or JSON with uploadId and conflict).",
       ].join(" "),
     });
   }

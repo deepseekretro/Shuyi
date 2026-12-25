@@ -131,6 +131,7 @@ export interface ZipFileAddOptions extends ZipAddOptions {
 
 interface ZipEntryMeta {
   nameBuffer: Buffer;
+  flags: number;
   method: number;
   time: number;
   date: number;
@@ -181,17 +182,18 @@ export class ZipWriter {
     method: number,
     time: number,
     date: number,
+    sizes?: { crc: number; compressed: number; uncompressed: number },
   ): Buffer {
     const header = Buffer.alloc(30);
     header.writeUInt32LE(LOCAL_FILE_HEADER_SIG, 0);
     header.writeUInt16LE(VERSION_NEEDED, 4);
-    header.writeUInt16LE(FLAG_UTF8 | FLAG_DATA_DESCRIPTOR, 6);
+    header.writeUInt16LE(sizes ? FLAG_UTF8 : FLAG_UTF8 | FLAG_DATA_DESCRIPTOR, 6);
     header.writeUInt16LE(method, 8);
     header.writeUInt16LE(time, 10);
     header.writeUInt16LE(date, 12);
-    header.writeUInt32LE(0, 14); // crc32 -> data descriptor
-    header.writeUInt32LE(0, 18); // compressed size -> data descriptor
-    header.writeUInt32LE(0, 22); // uncompressed size -> data descriptor
+    header.writeUInt32LE(sizes?.crc ?? 0, 14);
+    header.writeUInt32LE(sizes?.compressed ?? 0, 18);
+    header.writeUInt32LE(sizes?.uncompressed ?? 0, 22);
     header.writeUInt16LE(nameBuffer.length, 26);
     header.writeUInt16LE(0, 28); // extra length
     return header;
@@ -215,7 +217,11 @@ export class ZipWriter {
   }
 
   /** Add an in-memory entry. */
-  async addBuffer(name: string, data: Buffer | Uint8Array, options: ZipAddOptions = {}): Promise<void> {
+  async addBuffer(
+    name: string,
+    data: Buffer | Uint8Array,
+    options: ZipAddOptions & { sizesInLocalHeader?: boolean } = {},
+  ): Promise<void> {
     if (this.finalized) throw new Error("ZIP archive is already finalized");
     const nameBuffer = validateEntryName(name);
     const raw = Buffer.isBuffer(data) ? data : Buffer.from(data);
@@ -245,18 +251,21 @@ export class ZipWriter {
     const crc = crc32(raw);
     const { time, date } = dosDateTime(options.mtime ?? new Date());
     const localHeaderOffset = this.offset;
-    const entryBytes =
-      30 + nameBuffer.length + payload.length + 16;
+    const sizes = options.sizesInLocalHeader
+      ? { crc, compressed: payload.length, uncompressed: raw.length }
+      : undefined;
+    const entryBytes = 30 + nameBuffer.length + payload.length + (sizes ? 0 : 16);
     if (localHeaderOffset + entryBytes > MAX_UINT32) {
       throw new Error(`ZIP archive exceeds 4 GiB limit (${ZIP64_WRITER_ERROR})`);
     }
-    await this.writeAll(this.buildLocalHeader(nameBuffer, method, time, date));
+    await this.writeAll(this.buildLocalHeader(nameBuffer, method, time, date, sizes));
     await this.writeAll(nameBuffer);
     if (payload.length > 0) await this.writeAll(payload);
-    await this.writeAll(this.buildDataDescriptor(crc, payload.length, raw.length));
+    if (!sizes) await this.writeAll(this.buildDataDescriptor(crc, payload.length, raw.length));
 
     this.entries.push({
       nameBuffer,
+      flags: sizes ? FLAG_UTF8 : FLAG_UTF8 | FLAG_DATA_DESCRIPTOR,
       method,
       time,
       date,
@@ -352,6 +361,7 @@ export class ZipWriter {
       );
       this.entries.push({
         nameBuffer,
+        flags: FLAG_UTF8 | FLAG_DATA_DESCRIPTOR,
         method,
         time,
         date,
@@ -393,7 +403,7 @@ export class ZipWriter {
       header.writeUInt32LE(CENTRAL_DIRECTORY_SIG, 0);
       header.writeUInt16LE(VERSION_NEEDED, 4); // version made by
       header.writeUInt16LE(VERSION_NEEDED, 6); // version needed
-      header.writeUInt16LE(FLAG_UTF8 | FLAG_DATA_DESCRIPTOR, 8);
+      header.writeUInt16LE(entry.flags, 8);
       header.writeUInt16LE(entry.method, 10);
       header.writeUInt16LE(entry.time, 12);
       header.writeUInt16LE(entry.date, 14);

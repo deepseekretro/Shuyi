@@ -195,7 +195,7 @@ export function attachmentDisposition(filename: string, asciiFallback: string): 
     .replace(/[\r\n]/g, "")
     .replace(/[^\x20-\x7e]/g, "_")
     .replace(/["\\]/g, "_");
-  const utf8 = encodeURIComponent(String(filename || asciiFallback).replace(/[\r\n]/g, " ")).replace(
+  const utf8 = encodeURIComponent(String(filename || asciiFallback).toWellFormed().replace(/[\r\n]/g, " ")).replace(
     /['()*]/g,
     (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
   );

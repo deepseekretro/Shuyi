@@ -50,6 +50,7 @@ import {
   X,
 } from "lucide-react";
 
+import BookContentSearch from "@/components/BookContentSearch";
 import PdfReader, {
   type PdfReaderHandle,
   type PdfVariant,
@@ -64,6 +65,13 @@ import { PolishedToaster, showPolishedToast } from "@/components/ui/halo-toast";
 import { cn } from "@/lib/utils";
 import { api, ApiError } from "@/lib/client-api";
 import type { GlossaryConflict, GlossaryEntry } from "@/lib/translations";
+import {
+  READER_IMAGE,
+  readerLinks,
+  readerSearchText,
+  splitReaderLines,
+  type BookSearchHit,
+} from "@/lib/reader-search";
 import {
   createUploadMeter,
   filterTocChapters,
@@ -340,16 +348,21 @@ function renderInlineMarkdown(
   text: string,
   onNavigate?: (target: string) => void,
   options?: MarkdownLinkOptions,
+  hit?: BookSearchHit,
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
-  const pattern = /\[([^\]]+)\]\(([^)]+)\)/g;
   let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text)) !== null) {
+  let visibleOffset = 0;
+  const renderText = (part: string) => {
+    const start = visibleOffset;
+    visibleOffset += part.length;
+    return markSearchText(part, hit, start);
+  };
+  for (const match of readerLinks(text)) {
     if (match.index > lastIndex) {
-      nodes.push(text.slice(lastIndex, match.index));
+      nodes.push(renderText(text.slice(lastIndex, match.index)));
     }
-    const label = match[1];
+    const label = renderText(match[1]);
     const target = match[2];
     const resolvedTarget =
       options?.baseDir && !target.startsWith("/")
@@ -395,18 +408,32 @@ function renderInlineMarkdown(
     }
     lastIndex = match.index + match[0].length;
   }
-  if (lastIndex < text.length) nodes.push(text.slice(lastIndex));
+  if (lastIndex < text.length) nodes.push(renderText(text.slice(lastIndex)));
   return nodes;
 }
 
-function ReaderImage({ src, thumbSrc, alt }: { src: string; thumbSrc?: string; alt: string }) {
+function markSearchText(text: string, hit?: BookSearchHit, offset = 0): ReactNode {
+  if (!hit) return text;
+  const start = Math.max(0, hit.offset - offset);
+  const end = Math.min(text.length, hit.offset + hit.match.length - offset);
+  if (start >= end) return text;
+  return (
+    <span key={`search-${offset}`}>
+      {text.slice(0, start)}
+      <mark data-reader-search-match className="rounded-sm bg-amber-200 text-amber-950">{text.slice(start, end)}</mark>
+      {text.slice(end)}
+    </span>
+  );
+}
+
+function ReaderImage({ src, thumbSrc, alt, hit }: { src: string; thumbSrc?: string; alt: string; hit?: BookSearchHit }) {
   const [failed, setFailed] = useState(false);
   const [useFull, setUseFull] = useState(false);
   if (failed) {
     return (
       <div className="my-4 flex w-full flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border/70 bg-card/40 px-6 py-8 text-center">
         <ImageIcon className="size-6 text-muted-foreground" />
-        <p className="text-xs text-muted-foreground">[图片占位] {alt || "插图"}</p>
+        <p className="text-xs text-muted-foreground">[图片占位] {markSearchText(alt || "插图", hit)}</p>
       </div>
     );
   }
@@ -423,7 +450,7 @@ function ReaderImage({ src, thumbSrc, alt }: { src: string; thumbSrc?: string; a
         }}
         className="max-h-[70vh] w-auto max-w-full rounded-xl border border-border/70 bg-card/40 object-contain shadow-sm"
       />
-      {alt ? <figcaption className="text-xs text-muted-foreground">{alt}</figcaption> : null}
+      {alt ? <figcaption className="text-xs text-muted-foreground">{markSearchText(alt, hit)}</figcaption> : null}
     </figure>
   );
 }
@@ -433,20 +460,23 @@ function MarkdownView({
   bookId,
   onNavigate,
   linkOptions,
+  searchHit,
 }: {
   content: string;
   bookId?: string;
   onNavigate?: (target: string) => void;
   linkOptions?: MarkdownLinkOptions;
+  searchHit?: BookSearchHit;
 }) {
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const lines = splitReaderLines(content);
   const blocks: ReactNode[] = [];
-  let key = 0;
-  for (const rawLine of lines) {
+  for (const [key, rawLine] of lines.entries()) {
     const line = rawLine.trimEnd();
     if (!line.trim()) continue;
-    key += 1;
-    const imageMatch = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(line.trim());
+    const hit = searchHit?.line === key &&
+      readerSearchText(rawLine).slice(searchHit.offset, searchHit.offset + searchHit.match.length) === searchHit.match
+      ? searchHit : undefined;
+    const imageMatch = READER_IMAGE.exec(line.trim());
     if (imageMatch) {
       const [, alt, target] = imageMatch;
       const fileName = target.split("/").pop() || "";
@@ -460,23 +490,23 @@ function MarkdownView({
         !isDirect && bookId
           ? `/api/books/${bookId}/images/${encodeURIComponent(fileName)}?thumb=1&w=960`
           : undefined;
-      blocks.push(<ReaderImage key={key} src={src} thumbSrc={thumbSrc} alt={alt} />);
+      blocks.push(<ReaderImage key={`${key}:${src}`} src={src} thumbSrc={thumbSrc} alt={alt} hit={hit} />);
     } else if (line.startsWith("### ")) {
       blocks.push(
         <h3 key={key} className="pt-2 text-base font-semibold tracking-tight text-foreground">
-          {renderInlineMarkdown(line.slice(4), onNavigate, linkOptions)}
+          {renderInlineMarkdown(line.slice(4), onNavigate, linkOptions, hit)}
         </h3>,
       );
     } else if (line.startsWith("## ")) {
       blocks.push(
         <h2 key={key} className="pt-3 text-lg font-semibold tracking-tight text-foreground">
-          {renderInlineMarkdown(line.slice(3), onNavigate, linkOptions)}
+          {renderInlineMarkdown(line.slice(3), onNavigate, linkOptions, hit)}
         </h2>,
       );
     } else if (line.startsWith("# ")) {
       blocks.push(
         <h1 key={key} className="text-2xl font-semibold tracking-tight text-balance text-foreground">
-          {renderInlineMarkdown(line.slice(2), onNavigate, linkOptions)}
+          {renderInlineMarkdown(line.slice(2), onNavigate, linkOptions, hit)}
         </h1>,
       );
     } else if (line.startsWith("> ")) {
@@ -485,20 +515,20 @@ function MarkdownView({
           key={key}
           className="rounded-r-xl border-l-2 border-emerald-300 bg-emerald-50/60 px-4 py-2 text-sm text-muted-foreground"
         >
-          {renderInlineMarkdown(line.slice(2), onNavigate, linkOptions)}
+          {renderInlineMarkdown(line.slice(2), onNavigate, linkOptions, hit)}
         </blockquote>,
       );
     } else if (line.startsWith("- ")) {
       blocks.push(
         <p key={key} className="flex gap-2 text-sm leading-7 text-foreground/90">
           <span className="mt-2.5 size-1.5 shrink-0 rounded-full bg-emerald-400" />
-          <span>{renderInlineMarkdown(line.slice(2), onNavigate, linkOptions)}</span>
+          <span>{renderInlineMarkdown(line.slice(2), onNavigate, linkOptions, hit)}</span>
         </p>,
       );
     } else {
       blocks.push(
         <p key={key} className="text-[15px] leading-8 text-foreground/90">
-          {renderInlineMarkdown(line, onNavigate, linkOptions)}
+          {renderInlineMarkdown(line, onNavigate, linkOptions, hit)}
         </p>,
       );
     }
@@ -622,6 +652,25 @@ function BookProgressBreakdown({
   );
 }
 
+function EpubDownload({ book, compact = false }: { book: BookRecord; compact?: boolean }) {
+  if (!book.chapters.length || (book.status !== "done" && !book.chapters.some((chapter) => chapter.status === "done"))) {
+    return null;
+  }
+  return (
+    <a
+      href={`/api/books/${book.id}/export?format=epub`}
+      download
+      className={cn(
+        "inline-flex items-center gap-1.5 border border-border/80 bg-card/70 font-medium text-foreground transition-colors hover:border-ring/60 hover:bg-muted",
+        compact ? "h-7 rounded-md px-2.5 text-[11px]" : "h-9 rounded-full px-3.5 text-xs",
+      )}
+    >
+      <Download className="size-3.5" />
+      下载 EPUB
+    </a>
+  );
+}
+
 function BookToc({
   book,
   fill = false,
@@ -631,6 +680,7 @@ function BookToc({
   onOpenPdf,
   onOpenTocFile,
   onOpenChapter,
+  onOpenSearchHit,
 }: {
   book: BookRecord;
   fill?: boolean;
@@ -640,8 +690,13 @@ function BookToc({
   onOpenPdf: (book: BookRecord, variant?: PdfVariant) => void;
   onOpenTocFile: (book: BookRecord) => void;
   onOpenChapter: (book: BookRecord, chapter: ChapterRecord) => void;
+  onOpenSearchHit: (book: BookRecord, hit: BookSearchHit) => void;
 }) {
   const [query, setQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchToggleRef = useRef<HTMLButtonElement>(null);
+  const tocListRef = useRef<HTMLDivElement>(null);
+  const tocScrollTopRef = useRef<number | null>(null);
   useEffect(() => {
     setQuery("");
   }, [book.id]);
@@ -653,15 +708,24 @@ function BookToc({
   const lastReadId =
     readingProgress?.kind === "chapter" ? readingProgress.chapterId : undefined;
   const clearSearch = () => setQuery("");
+  useEffect(() => {
+    if (!searchOpen && tocListRef.current && tocScrollTopRef.current !== null) {
+      tocListRef.current.scrollTop = tocScrollTopRef.current;
+      tocScrollTopRef.current = null;
+    }
+  }, [searchOpen]);
 
   return (
     <div
       data-book-toc={book.id}
       onKeyDown={(event) => {
-        if (event.key === "Escape" && query) {
+        if (event.key === "Escape" && !event.nativeEvent.isComposing && (searchOpen || query)) {
           event.preventDefault();
           event.stopPropagation();
-          setQuery("");
+          if (searchOpen) {
+            setSearchOpen(false);
+            searchToggleRef.current?.focus();
+          } else setQuery("");
         }
       }}
       className={cn(
@@ -725,7 +789,25 @@ function BookToc({
         目录 · toc.md
       </button>
       {book.chapters.length > 0 ? (
-        <div className={cn("space-y-1 px-0.5 pb-1", fill && "shrink-0")}>
+        <button
+          ref={searchToggleRef}
+          type="button"
+          aria-expanded={searchOpen}
+          onClick={() => {
+            if (!searchOpen) tocScrollTopRef.current = tocListRef.current?.scrollTop ?? null;
+            setSearchOpen(!searchOpen);
+          }}
+          className="touch-target flex w-full shrink-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-[11px] font-medium text-foreground hover:bg-muted"
+        >
+          {searchOpen ? <ListTree className="size-3 shrink-0" /> : <Search className="size-3 shrink-0" />}
+          {searchOpen ? "返回目录" : "搜索正文"}
+        </button>
+      ) : null}
+      {searchOpen ? (
+        <BookContentSearch bookId={book.id} fill={fill} onSelect={(hit) => onOpenSearchHit(book, hit)} />
+      ) : null}
+      {book.chapters.length > 0 ? (
+        <div className={cn("space-y-1 px-0.5 pb-1", fill && "shrink-0", searchOpen && "hidden")}>
           <div className="relative flex items-center">
             <Search
               className="pointer-events-none absolute left-3 size-3.5 text-muted-foreground lg:left-2.5 lg:size-3"
@@ -768,9 +850,11 @@ function BookToc({
       ) : null}
       <div
         data-toc-list
+        ref={tocListRef}
         className={cn(
           "vfs-scroll space-y-0.5 overflow-y-auto pr-1",
           fill ? "min-h-0 flex-1" : "max-h-[min(55vh,520px)]",
+          searchOpen && "hidden",
         )}
       >
         {normalizedQuery && filteredChapters.length === 0 ? (
@@ -1396,6 +1480,8 @@ export default function ShuyiApp() {
   } | null>(null);
   const pdfReaderRef = useRef<PdfReaderHandle>(null);
   const [fileLoading, setFileLoading] = useState(false);
+  const fileRequestRef = useRef<AbortController | null>(null);
+  const [chapterSearchHit, setChapterSearchHit] = useState<BookSearchHit>();
   const [copiedVfsPath, setCopiedVfsPath] = useState(false);
   const vfsPathRef = useRef("/library");
   const historyRef = useRef<ReaderHistoryEntry[]>([]);
@@ -1709,18 +1795,27 @@ export default function ShuyiApp() {
     }
   }, []);
 
-  const openVfsFile = useCallback(async (path: string) => {
+  const openVfsFile = useCallback(async (path: string, hit?: BookSearchHit) => {
+    const request = new AbortController();
+    fileRequestRef.current = request;
     setFileLoading(true);
     setVfsError(null);
     try {
       const data = await api<{ file: VfsFile }>(
         `/api/vfs/file?path=${encodeURIComponent(path)}`,
+        { signal: request.signal },
       );
-      setActiveFile(data.file);
+      if (!request.signal.aborted) {
+        setActiveFile(data.file);
+        setChapterSearchHit(hit);
+      }
     } catch (error) {
-      setVfsError(errorMessage(error));
+      if (!request.signal.aborted) setVfsError(errorMessage(error));
     } finally {
-      setFileLoading(false);
+      if (fileRequestRef.current === request) {
+        fileRequestRef.current = null;
+        setFileLoading(false);
+      }
     }
   }, []);
 
@@ -1744,8 +1839,12 @@ export default function ShuyiApp() {
   }, []);
 
   const applyReaderTarget = useCallback(
-    async (entry: ReaderHistoryEntry) => {
+    async (entry: ReaderHistoryEntry, hit?: BookSearchHit) => {
       captureChapterProgress(true);
+      fileRequestRef.current?.abort();
+      fileRequestRef.current = null;
+      setChapterSearchHit(undefined);
+      if (entry.kind !== "file") setFileLoading(false);
       if (entry.kind === "dir") {
         setActiveFile(null);
         setActivePdf(null);
@@ -1766,16 +1865,16 @@ export default function ShuyiApp() {
       const parent = entry.path.split("/").slice(0, -1).join("/") || "/library";
       await Promise.all([
         vfsPathRef.current === parent ? Promise.resolve() : loadVfs(parent),
-        openVfsFile(entry.path),
+        openVfsFile(entry.path, hit),
       ]);
     },
     [captureChapterProgress, loadVfs, openVfsFile],
   );
 
   const visitReaderTarget = useCallback(
-    async (entry: ReaderHistoryEntry) => {
+    async (entry: ReaderHistoryEntry, hit?: BookSearchHit) => {
       pushHistory(entry);
-      await applyReaderTarget(entry);
+      await applyReaderTarget(entry, hit);
     },
     [pushHistory, applyReaderTarget],
   );
@@ -2208,7 +2307,7 @@ export default function ShuyiApp() {
   );
 
   const openChapter = useCallback(
-    (book: BookRecord, chapter: ChapterRecord) => {
+    (book: BookRecord, chapter: ChapterRecord, hit?: BookSearchHit) => {
       setSelectedBookId(book.id);
       setSelectedUploadId(null);
       setExpandedBookId(book.id);
@@ -2218,7 +2317,7 @@ export default function ShuyiApp() {
       void visitReaderTarget({
         kind: "file",
         path: `/library/${book.id}/chapters/${chapter.id}.md`,
-      });
+      }, hit);
     },
     [visitReaderTarget],
   );
@@ -2312,6 +2411,10 @@ export default function ShuyiApp() {
   const closeReader = useCallback(() => {
     captureChapterProgress(true);
     exitReaderFullscreen();
+    fileRequestRef.current?.abort();
+    fileRequestRef.current = null;
+    setFileLoading(false);
+    setChapterSearchHit(undefined);
     setReaderOpen(false);
     setMobileTocOpen(false);
     setMobileNavOpen(false);
@@ -2348,6 +2451,11 @@ export default function ShuyiApp() {
         ? Math.min(1, Math.max(0, saved.scrollRatio ?? 0))
         : 0;
     const applyScroll = () => {
+      const match = el.querySelector<HTMLElement>("[data-reader-search-match]");
+      if (match) {
+        el.scrollTop += match.getBoundingClientRect().top - el.getBoundingClientRect().top - el.clientHeight / 3;
+        return;
+      }
       const max = el.scrollHeight - el.clientHeight;
       el.scrollTop = ratio > 0 && max > 0 ? Math.round(max * ratio) : 0;
     };
@@ -2361,7 +2469,7 @@ export default function ShuyiApp() {
       window.cancelAnimationFrame(raf1);
       window.cancelAnimationFrame(raf2);
     };
-  }, [activeFile?.path]);
+  }, [activeFile, chapterSearchHit, fileLoading, readerOpen]);
 
   const activeTocProgressTarget =
     activeFile && activeFile.name === "toc.md" && !activeFile.chapterId
@@ -2728,6 +2836,12 @@ export default function ShuyiApp() {
       onOpenChapter={(targetBook, chapter) => {
         setMobileTocOpen(false);
         openChapter(targetBook, chapter);
+      }}
+      onOpenSearchHit={(targetBook, hit) => {
+        const chapter = targetBook.chapters.find((chapter) => chapter.id === hit.chapterId);
+        if (!chapter) return;
+        setMobileTocOpen(false);
+        openChapter(targetBook, chapter, hit);
       }}
     />
   );
@@ -3954,6 +4068,7 @@ export default function ShuyiApp() {
                   ) : null}
                 </>
               ) : null}
+              {activeBook ? <EpubDownload book={activeBook} compact /> : null}
               {activeBook ? (
                 <button
                   type="button"
@@ -4064,6 +4179,7 @@ export default function ShuyiApp() {
                   <MarkdownView
                     content={activeFile.content}
                     bookId={activeFile.bookId}
+                    searchHit={chapterSearchHit}
                     onNavigate={navigateFromMarkdown}
                     linkOptions={{
                       baseDir: activeFile.path.split("/").slice(0, -1).join("/"),
@@ -4189,6 +4305,7 @@ export default function ShuyiApp() {
                       </HaloButton>
                     )
                   ) : null}
+                  {detailBook ? <EpubDownload book={detailBook} /> : null}
                   {detailBook ? (
                     <button
                       type="button"

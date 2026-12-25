@@ -16,6 +16,8 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3
   - PDF 书籍书卡与目录提供「PDF」/「阅读版式译文 PDF」入口，打开内置 PDF 阅读器：原文 / 译文一键切换（有译文时默认显示译文）、上一页 / 下一页与页码跳转、适应宽度 / 放大 / 缩小、全屏（全屏时 `←/→` 翻页）、新窗口打开；Markdown 章节与目录仍可照常阅读
   - 响应式布局：宽屏保持三栏 / 两栏布局；窄屏（<1024px）隐藏侧栏，通过顶部栏的菜单 / 目录按钮打开抽屉（带遮罩，点击章节或遮罩自动收起），按钮具备 ≥40px 触控区域，弹窗适配小视口且页面无横向溢出
   - 目录搜索：左栏 / 中栏目录支持中文与 English 关键词过滤（不区分大小写，可按章节序号搜索），带清除按钮、结果统计与空状态，按 `Esc` 清空；不影响「打开书籍时仅自动滚动到上次阅读章节一次」与目录滚动位置
+  - 全书正文搜索：目录栏可切换到「搜索正文」，搜索当前书已保存的章节译文（中文与英文，英文不区分大小写），显示章节序号、标题与命中片段（高亮关键词），点击结果打开对应章节并滚动 / 高亮命中位置；结果最多 50 条（超出提示缩小范围），请求防抖并自动取消过期响应，与目录搜索互不干扰
+  - EPUB 下载：阅读工具栏与书籍详情提供「下载 EPUB」，导出标准 EPUB 3 文件（仅含已译章节、封面、可用插图与中文目录）
   - 上传进度：弹窗实时显示已上传 / 总字节数、平滑后的上传速度与预计剩余时间（基于滑动窗口计算，无轮询定时器），并保留上传完成后的解析阶段细分进度
   - 正文与插图分开进度：书卡、列表、详情与翻译任务浮层分别显示 `正文 x/y 章`（PDF 为 `页`）与 `插图 x/y`（无插图时不显示），后端 `GET /api/books` / `listBooks` 仅新增派生字段，不改变 MCP 行为
   - 快捷键与反馈：按 `?` 或帮助按钮打开快捷键面板（`Alt+←/→`、`F`、`Esc`、`←/→`），补充 `:focus-visible` 焦点环、aria 标签与列表加载 / 空状态反馈
@@ -26,7 +28,7 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3
 - 插图文字翻译与重建：不使用 OCR 工具，而是通过 MCP `get_book_image`（或 `read_virtual_file` 读取 `/library/<bookId>/images/<name>`）把图片直接作为 MCP image content 喂给多模态大模型并附带提示词；模型识别外文文字、翻译为简体中文并重建图片（图像编辑/生成工具输出 base64，或生成完整 SVG），再用 `save_book_image` 提交。原图备份在 `translations/<bookId>/images/original/`，阅读器自动显示重建后的中文图片；无外文文字或已是中文的图片用 `mark_skipped: true` 标记
 - 删除上传文件（前端或 `DELETE /api/uploads/[name]`、MCP `delete_upload`）时会同步清理对应的翻译记录与译文目录，不残留「正在翻译」的书籍
 - MCP 大规模 / 长文本支持：每本书共享术语表 `translations/<bookId>/glossary.json`（`get_glossary` / `update_glossary`）；列表接口与翻译任务支持 `offset` / `limit` 分页（`total` / `hasMore` / `nextOffset`）；`read_virtual_file` 支持 `offset` + `max_chars` 分块读取；超长章节可用 `save_translation_chapter_chunk` 分块保存，全部到齐后按与 `save_translation_chapter` 相同逻辑合并落盘；大文件上传可用 MCP 分块 / 断点续传 `begin_upload` → `upload_file_chunk` → `finish_upload`（`abort_upload` 放弃），避免单个超大 base64 JSON 请求
-- 单书导出（Markdown / JSON / ZIP）与整站备份 / 安全恢复（ZIP）：支持 HTTP 下载与 MCP `export_book` / `create_backup`，以及 HTTP `POST /api/backup/restore` 与 MCP `restore_backup` 恢复备份，详见下方「导出与备份」
+- 单书导出（Markdown / JSON / ZIP / EPUB）与整站备份 / 安全恢复（ZIP）：支持 HTTP 下载与 MCP `export_book` / `create_backup`，以及 HTTP `POST /api/backup/restore` 与 MCP `restore_backup` 恢复备份，详见下方「导出与备份」
 - 后台解析恢复：解析任务状态（`queued` / `reading` / `extracting` / `writing` / `done` / `error`）持久化在 `translations/<bookId>/.preprocess-job.json`；服务启动（含首次上传前，由中间件触发）会自动恢复可安全续跑的排队 / 非强制任务，无法恢复的旧任务、被删除 / 过期完成或中断的 `force` 重解析会明确标记为 `error` 并提供 `retryable` 提示，不会复活已删除或已取消的数据；同一时间只解析一个大文件（按队列串行），失败不会占用后续任务
 - 译文内容质量校验：`verify_translation` 保留原有硬性检查与返回字段，额外对每章做覆盖率 / 中文字符占比（未翻译检测）、Markdown 标题 / 段落结构漂移、数字 / 百分比 / 年份一致性、术语表译名一致性与图片占位检查；内容问题默认仅作为 `warnings` 返回（不改变 `ok`），传 `strict: true` 时警告也会使 `ok: false`。返回 `quality` 汇总、`contentChecks`（支持 `offset` / `limit` 分页的每章统计）、`suspiciousChapters`、`missingNumbers`、`glossaryInconsistencies`
 - 健康检查：`GET /api/health`
@@ -75,7 +77,8 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
 - `GET /api/books/[id]/pdf?variant=original|translated`：在线查看 / 下载原始或版式译文 PDF（支持 Range）
 - `GET /api/reading-progress`：列出所有书籍的阅读进度
 - `GET / PUT / DELETE /api/books/[id]/reading-progress`：读取 / 保存 / 清除单本书的阅读进度（`kind` 为 `chapter` 或 `pdf`）
-- `GET /api/books/[id]/export?format=md|json|zip`：导出单本书（默认 `md`，支持 `HEAD`；返回附件下载与 UTF-8 文件名）
+- `GET /api/books/[id]/export?format=md|json|zip|epub`：导出单本书（默认 `md`，支持 `HEAD`；返回附件下载与 UTF-8 文件名）
+- `GET /api/books/[id]/search?q=关键词`：搜索当前书已保存的章节译文正文（中文与英文，英文不区分大小写；`q` 长度 1–120），返回最多 50 条命中（`hits` 含 `chapterId` / `chapterIndex` / `chapterTitle` / `line` / `offset` / `before` / `match` / `after`，超出时 `truncated: true`）；支持通过请求中止取消扫描，无效参数返回 `400`，书籍不存在返回 `404`
 - `GET / PUT /api/books/[id]/glossary`：读取 / 保存单本书的术语表（与 MCP `get_glossary` / `update_glossary` 共用同一套校验、`withBookLock` 锁与原子写入；`PUT` 支持 `entries`、`remove`、`replace`，无效 book id / 载荷返回 `400`，书籍不存在返回 `404`）
 - `GET /api/backup`：下载整站备份 ZIP（可选 `?includeUploads=1` 同时备份上传文件；支持 `HEAD`）
 - `POST /api/backup/restore`：恢复备份 ZIP（`multipart/form-data` 字段 `file`、原始 `application/zip` 请求体，或 JSON `{ "uploadId": "...", "conflict": "skip|overwrite" }`；超过恢复大小上限返回 `413`，无效归档 / 参数返回 `400`，上传不存在返回 `404`）
@@ -84,13 +87,14 @@ PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppl
 
 ### 单书导出
 
-`GET /api/books/[id]/export?format=md|json|zip`（无效 book id / 格式返回 `400` JSON，书籍不存在返回 `404`，仍在预处理或尚无章节返回 `409`；`markdown` 视作 `md`）：
+`GET /api/books/[id]/export?format=md|json|zip|epub`（无效 book id / 格式返回 `400` JSON，书籍不存在返回 `404`，仍在预处理或尚无章节返回 `409`；`markdown` 视作 `md`；`HEAD` 返回相同响应头与 `Content-Length`）：
 
 - `format=md`（默认）：按阅读顺序合并的 Markdown，包含中文书名、`原书名`、`原作者：中文名（原名）`、目录与各章译文；未翻译或译文文件缺失的章节会给出占位提示而不是报错。`Content-Type: text/markdown; charset=utf-8`
 - `format=json`：结构化 JSON（`format: "shuyi-book-export"`、`version: 1`、`exportedAt`、`book` 元数据、`chapters` 译文内容、存在时的 `glossary` 与 `readingProgress`），不包含 `currentBatch`、`preprocess`、封面路径等内部临时字段。`Content-Type: application/json; charset=utf-8`
 - `format=zip`：可移植书籍包，包含 `README.md`、`toc.md`、`book.json`（同 JSON 导出结构）、存在时的 `glossary.json` / `reading-progress.json`、`chapters/*.md`、`source/*.md`、`images/`（重建后的中文插图）、`images/original/`（原图备份，若存在）与 `translated.pdf`（若存在）。`Content-Type: application/zip`
+- `format=epub`：标准 EPUB 3 电子书（`application/epub+zip`）。第一个条目为未压缩、无 data descriptor 的 `mimetype`（`application/epub+zip`），随后是 `META-INF/container.xml`、`EPUB/book.opf`（`zh-CN` 语言、中文书名 / 作者、`dcterms:modified`、manifest / spine）、中文 `nav.xhtml` 目录、`book.css`、合法 XHTML 章节（仅包含已保存译文的章节，按阅读顺序进入 spine）与封面；正文图片占位会嵌入可用的已译 / 原图插图（WebP / BMP / SVG 会经 `@napi-rs/canvas` 转为 PNG），缺失或损坏的图片显示为 `［插图不可用：…］` 占位；无封面时生成含中文书名与作者的 SVG 兜底封面；章节内相对链接会改写为书内章节链接，外部链接保留，脚本 / 危险链接被移除。没有已译章节时返回 `409`；完全使用内置 ZIP 写入器，不依赖外部工具
 
-ZIP 由内置的无依赖流式写入器生成（UTF-8 文件名、store / deflate 自适应），图片与 PDF 直接从磁盘流式写入临时归档，不会整本读入内存。
+ZIP 由内置的无依赖流式写入器生成（UTF-8 文件名、store / deflate 自适应），图片与 PDF 直接从磁盘流式写入临时归档，不会整本读入内存。EPUB 导出复用同一写入器，并通过 `satteri` 将 Markdown 译文渲染为结构化 XHTML。
 
 ### 整站备份
 
@@ -173,7 +177,7 @@ MCP 工具：
   - `save_pdf_page_translation`：`bookId`、`blocks`（或别名 `translations`，数组 `[{ blockId, text }]` 或映射 `{ blockId: text }`）、可选 `page`（校验 blockId 属于该页）、可选 `rebuild`（默认 `true`）；按块保存 PDF 译文并重建 `translated.pdf`，返回 `updated`、`translatedPdfFile`、`pdfBuildError`、`warnings`
   - `rebuild_translated_pdf`：`bookId`，从已保存的 `pdf-translations.json` 重新生成版式译文 `translated.pdf`（配合 `LIBREGET_DEFER_PDF_REBUILD=true` 批量保存后统一重建）
   - `update_translation_titles`：`bookId`、可选 `titleZh`（中文书名）、可选 `authorZh`（中文作者名）、可选 `titles`（`[{ chapter, title }]` 中文目录标题）；更新 `book.json` 并重新生成 `toc.md` / `README.md`
-  - `export_book`：`bookId`、可选 `format`（`md` / `json` / `zip`）；返回导出元数据与 Markdown / JSON / ZIP 下载 URL
+  - `export_book`：`bookId`、可选 `format`（`md` / `json` / `zip` / `epub`）；返回导出元数据与 Markdown / JSON / ZIP / EPUB 下载 URL
   - `create_backup`：可选 `includeUploads`（默认 `false`）；返回整站备份 ZIP 的摘要与下载 URL
   - `restore_backup`：`uploadId`（上传 id / storedName / 原文件名，也支持 `filename`）、可选 `conflict`（`skip` 默认 / `overwrite`）；恢复已上传的备份 ZIP（先用 `upload_file` 或分块上传，不要把整包 base64 放进工具参数），返回与 `POST /api/backup/restore` 相同的恢复摘要
 
@@ -250,7 +254,7 @@ pnpm test
 HOST=127.0.0.1 PORT=4321 node --env-file=.env dist/server/entry.mjs
 ```
 
-`pnpm test` 使用 Node 内置测试运行器（`node --test`），通过 `tests/register.mjs` 解析 `@/*` 别名并把 `LIBREGET_TRANSLATION_DIR` / `LIBREGET_UPLOAD_DIR` 指向临时目录，不会读写真实的 `translations/` 与 `uploads/`；覆盖纯 JS ZIP 读写（store / deflate / data descriptor / UTF-8 文件名 / ZIP64 读取 / 路径安全攻击 / CRC 与截断损坏 / zip-bomb 限制）、导出 Markdown / JSON / ZIP、整站备份（含 `includeUploads` 与临时文件 / 符号链接 / `.mcp-uploads` 会话过滤）、备份恢复（roundtrip、skip / overwrite、缺失上传、清单与结构校验、失败回滚、staging 清理、HTTP 200/400/404/413 与 MCP `restore_backup`）、上传扩展名嗅探与文件名清理、MCP 分块上传会话（乱序 / 幂等重试 / 校验 / 大小上限 / 清理与过期回收）、增强验收检查与术语表、阅读进度校验、VFS 路径安全、章节保存与标题更新、PDF 版式块解析 / 映射、插图工作流（领取 / 租约过期续跑、批量保存与部分失败、图注渲染、回滚、审计、持久化与清理、原图 / 缩略图路由与参数校验），以及前端体验辅助函数（上传测速 / ETA、目录过滤、正文与插图进度）、后台解析恢复（持久化任务状态、启动自动恢复安全任务、中断的 `force` 重解析保留旧译本 / 术语表并标记可重试、删除取消后不复活、并发入队去重与暂存目录清理）。测试与运行时均不依赖系统 `unzip` CLI。
+`pnpm test` 使用 Node 内置测试运行器（`node --test`），通过 `tests/register.mjs` 解析 `@/*` 别名并把 `LIBREGET_TRANSLATION_DIR` / `LIBREGET_UPLOAD_DIR` 指向临时目录，不会读写真实的 `translations/` 与 `uploads/`；覆盖纯 JS ZIP 读写（store / deflate / data descriptor / UTF-8 文件名 / ZIP64 读取 / 路径安全攻击 / CRC 与截断损坏 / zip-bomb 限制）、导出 Markdown / JSON / ZIP、整站备份（含 `includeUploads` 与临时文件 / 符号链接 / `.mcp-uploads` 会话过滤）、备份恢复（roundtrip、skip / overwrite、缺失上传、清单与结构校验、失败回滚、staging 清理、HTTP 200/400/404/413 与 MCP `restore_backup`）、上传扩展名嗅探与文件名清理、MCP 分块上传会话（乱序 / 幂等重试 / 校验 / 大小上限 / 清理与过期回收）、增强验收检查与术语表、阅读进度校验、VFS 路径安全、章节保存与标题更新、PDF 版式块解析 / 映射、插图工作流（领取 / 租约过期续跑、批量保存与部分失败、图注渲染、回滚、审计、持久化与清理、原图 / 缩略图路由与参数校验），以及前端体验辅助函数（上传测速 / ETA、目录过滤、正文与插图进度）、后台解析恢复（持久化任务状态、启动自动恢复安全任务、中断的 `force` 重解析保留旧译本 / 术语表并标记可重试、删除取消后不复活、并发入队去重与暂存目录清理）、标准 EPUB 3 结构导出（mimetype 首条未压缩、container / OPF / nav、仅已译章节、封面与插图、链接与危险协议处理、HTTP GET / HEAD 与 MCP `export_book`）和全书正文搜索（中英文与大小写不敏感、片段与偏移、结果上限、请求取消与路由校验）。测试与运行时均不依赖系统 `unzip` CLI。
 
 `pnpm dev` / `pnpm build` 会先执行 `scripts/prepare-pdfjs.mjs`，把 `pdfjs-dist` 的 worker、cmaps 与 standard_fonts 复制到 `public/pdfjs/`（已 gitignore），供浏览器端 PDF 阅读器离线加载。中文字体默认读取 `assets/fonts/NotoSansSC-Regular.otf` 与 `NotoSansSC-Bold.otf`，也可用 `LIBREGET_FONT_DIR` 指定字体目录。
 
