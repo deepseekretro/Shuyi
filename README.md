@@ -48,8 +48,8 @@ Astro + Cult UI 构建的图书翻译工作台：上传 EPUB / PDF / MOBI / AZW3
 
 1. 上传 `.epub`、`.pdf` 或 `.mobi`（含 `.azw3`）后，包装器解析原文，按章节（PDF 按页 / 分块，MOBI 按 spine）拆分为 `translations/<uploadId>/source/NNNN.md`，写入 `book.json`；配置了 `LIBREGET_NOTIFY_WEBHOOK` 时发送 `book.translate_requested` Webhook（携带本批章节列表 `batchChapters`），未配置时书籍保持「等待大模型通过 MCP 翻译」，由 MCP 直接驱动。
 2. 预处理会解析 EPUB/PDF/MOBI、提取封面与全部插图、写出 `source/NNNN.md`、`book.json`、`toc.md`、`README.md`；网页 `POST /api/upload` 立即返回并在后台预处理（可通过 `book.preprocess` 查看阶段与进度），MCP `upload_file` 与 `finish_upload` 默认等待预处理完成后再返回（`finish_upload` 可用 `wait_for_processing: false` / `async: true` 改为后台预处理），MCP `get_translation_job` 也会等待预处理结束。
-3. 大模型只需调用 `get_translation_job` 获取任务与 `prompt`（已包含整书翻译、图片占位保留、插图文字翻译重建、书名、作者名与目录标题翻译要求），通过 `read_virtual_file` 读取原文，翻译为简体中文后用 `save_translation_chapter` 写回 `chapters/NNNN.md`；保存时必须同时传入中文 `title`，并调用 `update_translation_titles` 更新中文书名 `titleZh`、中文作者名 `authorZh` 与全部章节标题，确保 `toc.md`、`README.md` 与界面书名、作者、目录均为中文。
-4. 插图处理：逐张调用 `get_book_image` 把图片直接交给多模态模型查看（不要使用 OCR 工具），将图中外文文字翻译为简体中文并重建图片，再调用 `save_book_image` 提交 `image_base64` 或 `svg`；没有外文文字或已是中文的图片传 `mark_skipped: true`。`get_translation_job` 返回 `pendingImages`，全部处理完后为空。
+3. 大模型调用 `get_translation_job` 获取任务、翻译提示词与插图选择，通过 `read_virtual_file` 读取原文，翻译为简体中文后用 `save_translation_chapter` 写回 `chapters/NNNN.md`；保存时同时传入中文 `title`，并调用 `update_translation_titles` 更新中文书名 `titleZh`、中文作者名 `authorZh` 与全部章节标题。正文和书籍信息可独立于插图选择处理，始终保留图片占位符和路径。
+4. 有待处理插图且用户尚未决定时，主 Agent 在对话中询问是否一并处理，并用 `process_illustrations` 记录答复。仅在用户同意后，按下方“插图工作流”交给多模态模型直接看图，不使用 OCR。选择只译正文时，保留原图及待处理状态，之后仍可同意处理。
 5. 每保存一章更新进度；配置了 Webhook 时，当前批次完成后发送下一批 `book.translate_requested`，全部完成后发送 `book.translated`；未配置 Webhook 时不会报错，全部由 MCP 驱动。
 
 PDF 文本提取使用 `pdfjs-dist`（legacy build，纯 JS，无需系统 poppler）；扫描版 PDF 无可提取文本时会标记失败并发送 `book.failed`。MOBI / KF8 解析使用 `@lingo-reader/mobi-parser`，支持 MOBI6 与 KF8/AZW3，自动提取封面、插图与目录标题。
@@ -152,11 +152,11 @@ MCP 工具：
   - `delete_upload`：按 `id` 删除上传文件
   - `list_virtual_files`：列出 `/library` 虚拟目录中的译书、原文与章节（含 `glossary.json`）；支持 `offset` / `limit` 分页（返回 `total`、`offset`、`limit`、`hasMore`、`nextOffset`）
   - `read_virtual_file`：读取虚拟目录中的原文或译文文件（Markdown / JSON）；长文件用 `offset` + `max_chars` 分块读取（返回 `totalChars`、`truncated`、`hasMore`、`nextOffset`，把 `nextOffset` 作为下一次 `offset` 直到为 `null`）；读取 `/library/<bookId>/images/<name>` 时直接返回 MCP image content 与插图翻译提示词
-  - `get_translation_job`：`bookId`，返回 `ready`、`imageCount`、`imagesTranslated`、`imagesSkipped`、`pendingImages`、`imagePrompt`、术语表 `glossary`（`path`、`exists`、`entries`、`count`）、可直接使用的翻译提示词 `prompt`（含整书翻译、术语表、图片占位保留 `![说明](../images/xxx.jpg)`、插图文字翻译重建、书名、作者名与目录翻译要求）、进度、待译章节、当前批次 `batch`、`batchChapters`、作者翻译状态 `authorZhTranslated`，以及目录标题 `toc` 与 `tocTranslationRequired`；PDF 书籍额外返回 `pdf`（`layout`、`pageCount`、`translatedPdfFile`、`buildError` 与按页分组的 `pages`：`blockId`、原文 `text`、是否已译 `translated`、`translation`）。大列表分页：`offset` / `limit` 控制 `toc` / `book.chapters`，`image_offset` / `image_limit` 控制 `pendingImages`，`page_offset` / `page_limit` 控制 `pdf.pages`；返回顶层 `total`、`offset`、`limit`、`hasMore`、`nextOffset` 及 `pagination` 明细
+  - `get_translation_job`：`bookId`、可选 `process_illustrations`，返回 `ready`、`imageCount`、`imagesTranslated`、`imagesSkipped`、`pendingImages`、插图范围 `illustrations`、术语表 `glossary`、翻译提示词 `prompt`、进度、待译章节、当前批次 `batch`、`batchChapters`、作者翻译状态 `authorZhTranslated`、目录标题 `toc` 和 `tocTranslationRequired`。仅当插图已获同意且有待处理项时返回 `imagePrompt`。PDF 书籍额外返回 `pdf`（版式、页数、输出状态与按页分组的文本块）。大列表分页：`offset` / `limit` 控制 `toc` / `book.chapters`，`image_offset` / `image_limit` 控制 `pendingImages`，`page_offset` / `page_limit` 控制 `pdf.pages`；跟随 `hasMore` / `nextOffset` 及 `pagination` 明细
   - `get_glossary`：`bookId`；读取本书共享术语表 `/library/<bookId>/glossary.json`（`translations/<bookId>/glossary.json`，结构 `{ version, entries: [{ source, target, note?, category? }], updatedAt }`）
   - `update_glossary`：`bookId`，`entries`（`[{ source, target, note?, category?, remove? }]`）、可选 `remove`（待删除的 source 列表）、可选 `replace`（`true` 时整体替换）；`source` / `target` 去空白后不可为空，按 `source` 去重（不区分大小写），在 `withBookLock` 下原子写入，返回 `added`、`updated`、`removed`、`unchanged`、`count` 与完整 `entries`
-  - `plan_translation`：`bookId`、可选 `parts`、可选 `prompt`；服务端生成待译计划：待译章节、每章字数 / 块数 / 图片数、共享术语表 `glossary`、并行分段建议（默认按约 6 万字分段）与 `dispatch`（提示调用方自动为每个分段并行派遣子 Agent，并遵循 / 更新术语表），远程 MCP 可直接调用
-  - `verify_translation`：`bookId`，可选 `strict`（默认 `false`）、`offset` / `limit`（分页每章统计）；服务端端到端验收：硬性检查 `status=done`、`pendingChapters`、`tocTranslationRequired`、书名 / 作者中文翻译、`pendingImages`、中文目录标题、PDF 块数（对照 `layout.json`）、图片占位缺失、`translated.pdf` 是否存在且非空、`README.md` / `toc.md`；内容质量检查（默认仅 `warnings`，`strict: true` 时令 `ok: false`）：每章字符覆盖率、中文字符占比 / 未翻译检测、Markdown 标题 / 段落结构、缺失数字（统一全角 / 千分位 / 百分比 / 小数尾零，忽略单数字普通整数）、术语表译名缺失、图片占位顺序。返回原有字段以及 `quality`、`contentChecks`（含 `chapters` 与 `pagination`）、`suspiciousChapters`、`missingNumbers`、`glossaryInconsistencies`，远程 MCP 可直接调用
+  - `plan_translation`：`bookId`、可选 `parts`、`prompt` 与 `process_illustrations`；返回待译章节、每章字数 / 块数 / 图片数、插图范围 `illustrations`、共享术语表 `glossary`、并行分段建议（默认按约 6 万字分段）与 `dispatch`。并行子 Agent 只翻译分配的章节正文与标题，主 Agent 负责插图选择
+  - `verify_translation`：`bookId`、可选 `require_image_completion`、`strict`、`offset` / `limit`（分页每章统计）。检查正文、书名、作者、目录、图片占位和 PDF 版式及产物；始终返回 `pendingImages` 与 `pendingImagesTotal`。只有明确选择只翻正文时，待处理插图才不影响 `ok`；传 `require_image_completion: true` 可强制检查插图是否全部处理。`strict: true` 单独控制内容质量警告是否令验收失败（字符覆盖率、中文占比、结构、数字、术语、图片占位顺序）
   - `get_pdf_chapter_blocks`：`bookId`、可选 `include_block_ids`；返回 PDF 每章对应的版式块数量（及可选 blockId 列表），供远程批量保存前校验段落数
   - `list_book_images`：`bookId`，列出插图文件名、URL、是否已翻译 / 跳过、工作流状态（`status`、`mode`、`attempts`、`claimedBy`、`leaseExpiry`、`lastError`、`note`、`updatedAt`、`width`、`height`、`originalBackup`、`originalUrl`、`thumbUrl`）、`pendingImages`、`workflow` 摘要（计数、活跃 / 过期租约、最近错误、模式统计）与提示词；支持 `offset` / `limit` 分页（返回 `total`、`offset`、`limit`、`hasMore`、`nextOffset`）
   - `get_book_image`：`bookId`、`name`，可选 `original: true` 查看 `images/original/<name>` 原图备份；直接返回图片内容（MCP image content）和提示词，要求多模态模型查看图片、翻译外文文字并重建图片（不使用 OCR）
@@ -181,12 +181,18 @@ MCP 工具：
 翻译流程完全由 MCP 工具驱动，不需要任何本地脚本；`plan` / `verify` / PDF 块数校验都在服务端完成：
 
 1. 上传 EPUB/PDF/MOBI：小文件用 `upload_file` 单次上传；大文件用分块上传 `begin_upload`（`filename`、`total_chunks`）→ 按建议 ≤ 4 MB（原始字节硬上限 16 MB）逐块调用 `upload_file_chunk`（每块单独 base64 编码，可乱序、可幂等重试）→ `finish_upload`（`uploadId`），默认同步完成预处理并返回 `bookId` / `translation`。需要立即返回时 `finish_upload` 传 `wait_for_processing: false` 或 `async: true`，随后轮询 `GET /api/books/<bookId>` 的 `book.preprocess` 或调用 `get_translation_job`；中途放弃调用 `abort_upload`。单文件总大小遵循上传上限（默认 1 GB）。
-2. `get_translation_job` 获取 `prompt`、章节列表、术语表 `glossary` 与进度；`plan_translation`（可选 `parts`、`prompt`）获取待译章节、分段建议、每章块数与图片数，以及 `dispatch` 并行子 Agent 派遣说明（章节较多时自动为每个分段并行派遣一个子 Agent，各自只翻译分配的章节）。列表较大时用 `offset` / `limit`（以及 `image_offset` / `page_offset` 等）翻页，跟随 `hasMore` / `nextOffset`。
+2. `get_translation_job` 获取 `prompt`、章节列表、术语表 `glossary` 与进度；`plan_translation`（可选 `parts`、`prompt`）获取分段建议与 `dispatch` 并行子 Agent 派遣说明。主 Agent 按下方“插图选择”检查 `illustrations`。列表较大时用 `offset` / `limit`（以及 `image_offset` / `page_offset` 等）翻页，跟随 `hasMore` / `nextOffset`。
 3. 翻译前调用 `get_glossary` 读取本书共享术语表，严格遵循已有译名；翻译中发现重要人名、地名、术语时用 `update_glossary` 增量添加（`replace: true` 可整体替换，`remove` 或 `entries: [{ source, remove: true }]` 删除），让并行子 Agent 与后续章节保持一致。
 4. `read_virtual_file` 读取 `/library/<bookId>/source/NNNN.md`（长文件用 `offset` + `max_chars` 分块，直到 `nextOffset` 为 `null`），模型翻译后调用 `save_translation_chapter` 写回中文标题与译文；单章过长时改用 `save_translation_chapter_chunk`（`chunk_index` / `total_chunks` / 首块 `title`，可 `reset: true` 重来，分块未到齐不会计入已译），最后一块到齐后与 `save_translation_chapter` 同样落盘；PDF 可用 `get_pdf_chapter_blocks` 校验块数，或用 `save_pdf_page_translation` 按块保存。
-5. `update_translation_titles` 写入 `titleZh`、`authorZh` 与全部中文目录标题；插图按下方“插图工作流”处理（多模态模型直接看图重建，不使用 OCR）。
+5. `update_translation_titles` 写入 `titleZh`、`authorZh` 与全部中文目录标题。主 Agent 仅在 `illustrations.shouldProcess` 为 `true` 时按下方“插图工作流”安排处理。
 6. 延迟重建模式下调用 `rebuild_translated_pdf` 统一生成 `translated.pdf`。
-7. `verify_translation` 验收：硬性检查 `status=done`、`pendingChapters`、`tocTranslationRequired`、`pendingImages`、中文标题、PDF 块数、图片占位、`translated.pdf` 与 `README.md`/`toc.md`，并检查每章覆盖率 / 中文字符占比、结构、数字、术语表译名与图片顺序（内容问题在 `warnings` 与 `quality` / `contentChecks` 中给出，不改变 `ok`；需要全部通过时传 `strict: true`）。`ok: true` 即完成；用 `get_glossary` / `update_glossary` 或前端「术语表」补齐术语后重试。
+7. `verify_translation` 验收：`ok: true` 表示选定的范围通过。即使只译正文，图片占位也必须保留，且应向用户报告 `pendingImagesTotal`。需要对插图完成情况做完整验收时传 `require_image_completion: true`，需要内容质量警告也算失败时传 `strict: true`。
+
+### 插图选择（MCP）
+
+`get_translation_job` 和 `plan_translation` 都返回 `illustrations`，其中 `decision` 为 `undecided`（未决定）、`accepted`（同意）或 `declined`（只译正文与书籍信息），`pendingCount` 是全书待处理插图数，不受分页影响。有待处理插图且 `illustrations.decisionRequired: true` 时，主 Agent 在对话中向用户展示 `illustrations.question.text`，在收到答复前不领取、处理或跳过插图。正文、书名、作者和目录可先译；没有待处理插图时不询问。问题及 `question.tool`、`question.choices[].arguments` 包在工具的 JSON 文本结果中；当前 HTTP 端点没有原生 MCP 弹窗。
+
+用户已明确偏好时，可直接用 `get_translation_job` 或 `plan_translation` 传 `process_illustrations: true`（同意）或 `false`（只译正文与书籍信息），不必再次询问。无交互调用方可传入已获授权的明确选择；没有偏好则省略参数，保持未决定。选择按书保存到 `illustration-choice.json`，后续请求省略参数会沿用已保存的选择。拒绝不会覆盖原图、改变占位符或把待处理插图标为跳过；日后传 `true` 可继续处理剩余插图。专门的插图 API/MCP 工具仍支持直接管理单张或多张图片。
 
 ### 插图工作流（批处理、断点续跑、可审计、可回滚）
 
@@ -202,7 +208,7 @@ MCP 工具：
 6. 图片路由 `GET /api/books/<id>/images/<name>`：
    - `?variant=original`：返回 `images/original/<name>` 原图备份（缺失 404）；
    - `?thumb=1&w=360`：返回缓存 WebP 缩略图（`w` 限定 64..960，默认 360，缓存在 `images/.thumb-cache/`，支持与 `variant=original` 组合；非法参数 400，缺失 404，损坏 400）；阅读器插图使用 `loading="lazy"`、`decoding="async"` 与缩略图 URL，加载失败自动回退原图。
-7. 未完成（`pendingImages` 非空）继续领取处理，完成后用 `verify_translation` 验收。
+7. 已选择处理插图的任务可继续领取 `pendingImages` 中的图片，完成后用 `verify_translation` 验收。
 
 MCP 客户端配置示例（Streamable HTTP）：
 

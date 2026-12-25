@@ -74,6 +74,11 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Expose-Headers": "Mcp-Session-Id, MCP-Protocol-Version",
 };
 
+const PROCESS_ILLUSTRATIONS_INPUT = {
+  type: "boolean",
+  description: "Optional explicit user choice, saved for this book: true processes pending illustrations; false translates text and metadata only, preserving images and placeholders. Omit when the user has not decided or to reuse their saved choice.",
+};
+
 const TOOLS = [
   {
     name: "upload_file",
@@ -300,7 +305,7 @@ const TOOLS = [
   {
     name: "get_translation_job",
     description:
-      "Get a book's model-translation job: readiness, image count, pendingImages, the shared glossary (per-book entries and path), ready-to-use translation prompt (including glossary usage, image-placeholder preservation, image-text translation/rebuild rules, and book/chapter title translation rules), progress, pending chapter indexes, current batch, chapter list with sourcePath/sourceTitle/status, and the table-of-contents titles with whether each title / book title has been translated to Chinese. For PDF books it also returns pdf: layout status, pageCount, translatedPdfFile / buildError, and pages with text blocks (blockId like p1-b0, source text, translated status/translation) for use with save_pdf_page_translation. Large chapter lists (toc/book.chapters), pendingImages and pdf.pages are paginated: pass offset/limit for chapters, image_offset/image_limit for pendingImages and page_offset/page_limit for pdf.pages; response includes total/offset/limit/hasMore/nextOffset and per-list pagination metadata.",
+      "Get a book's translation job: readiness, progress, pending chapters, current batch, glossary, translation prompt, title translation status, pendingImages, and illustrations scope. If illustrations.decisionRequired is true, ask the user illustrations.question.text before starting any image work and submit their choice via process_illustrations. Text and metadata translation can proceed independently. For PDFs, pdf includes layout/build status and pages with text blocks for save_pdf_page_translation. Pass offset/limit for chapters, image_offset/image_limit for pendingImages, and page_offset/page_limit for PDF pages; follow hasMore/nextOffset.",
     inputSchema: {
       type: "object",
       properties: {
@@ -308,6 +313,7 @@ const TOOLS = [
           type: "string",
           description: "Book id (upload id), e.g. 4cb8957b1778",
         },
+        process_illustrations: PROCESS_ILLUSTRATIONS_INPUT,
         offset: {
           type: "integer",
           description: "Chapter list pagination offset for toc/book.chapters (default 0).",
@@ -410,7 +416,7 @@ const TOOLS = [
   {
     name: "plan_translation",
     description:
-      "Server-side translation plan for a book: pending chapters with character/block/image counts, suggested parallel parts (split by ~60k chars unless 'parts' is given), the shared glossary (entries, path and instruction to call get_glossary/update_glossary) and dispatch instructions telling the caller to automatically spawn one sub-agent per part in parallel. Works fully over MCP for remote servers. Pass prompt: true to include the translation prompt and instructions.",
+      "Plan translation over MCP: pending chapters, character/block/image counts, glossary and suggested parallel parts (~60k chars unless parts is given). Workers only translate their assigned chapter text and titles. The coordinating agent checks illustrations.decisionRequired and asks illustrations.question.text before starting image work; pass process_illustrations to record an explicit user choice. Text and metadata can proceed independently. Pass prompt: true for the full translation prompt.",
     inputSchema: {
       type: "object",
       properties: {
@@ -418,6 +424,7 @@ const TOOLS = [
           type: "string",
           description: "Book id (upload id).",
         },
+        process_illustrations: PROCESS_ILLUSTRATIONS_INPUT,
         parts: {
           type: "integer",
           description: "Optional number of parallel parts to split pending chapters into.",
@@ -433,7 +440,7 @@ const TOOLS = [
   {
     name: "verify_translation",
     description:
-      "Server-side end-to-end verification of a translated book. Hard checks (issues): status=done, pendingChapters, tocTranslationRequired, titleZh/authorZh translation, pendingImages, non-Chinese chapter titles, PDF block counts vs layout.json, missing image placeholders, translated.pdf presence/size, and README.md/toc.md. Content-quality checks (warnings, never flip ok unless strict=true): per-chapter source/translation character coverage, CJK ratio / untranslated detection, Markdown heading/paragraph structure drift (PDF keeps hard block counts), missing Arabic numbers/percentages/years after normalization, missing glossary targets for source terms present in the source chapter, and image placeholder order. Returns existing fields plus quality, contentChecks (paged chapters with offset/limit), suspiciousChapters, missingNumbers and glossaryInconsistencies; works fully over remote MCP.",
+      "Verify translated chapters, titles, image placeholders and PDF layout/output. Pending images are always reported and fail verification unless the user explicitly chose text-only translation. Set require_image_completion: true to require completed illustrations regardless of that choice. Content-quality warnings cover translation coverage, CJK ratio, Markdown structure, missing numbers/glossary terms, and image placeholder order. strict: true makes warnings fail verification; per-chapter stats support offset/limit.",
     inputSchema: {
       type: "object",
       properties: {
@@ -445,6 +452,10 @@ const TOOLS = [
           type: "boolean",
           description:
             "When true, warnings also fail the verification (ok=false). Default false: warnings are reported but do not change ok.",
+        },
+        require_image_completion: {
+          type: "boolean",
+          description: "When true, pending images fail verification even if the user selected text-only translation. Does not change the saved illustration choice.",
         },
         offset: {
           type: "integer",
@@ -1042,6 +1053,14 @@ function textContent(text: string, isError = false) {
   return { content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) };
 }
 
+function optionalBooleanArg(args: Record<string, unknown>, name: string): boolean | undefined {
+  const value = args[name];
+  if (value !== undefined && typeof value !== "boolean") {
+    throw new Error(`'${name}' must be a boolean`);
+  }
+  return value;
+}
+
 const DEFAULT_PAGE_LIMIT = 100;
 const MAX_PAGE_LIMIT = 500;
 
@@ -1524,7 +1543,9 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
       const chapterPaging = parsePaging(args);
       const imagePaging = parsePaging(args, "image_offset", "image_limit");
       const pagePaging = parsePaging(args, "page_offset", "page_limit");
-      const job = await getTranslationJob(bookId);
+      const job = await getTranslationJob(bookId, {
+        processIllustrations: optionalBooleanArg(args, "process_illustrations"),
+      });
       const { pdf: jobPdf, ...jobRest } = job;
       const chapterPage = paginateItems(job.toc, chapterPaging.offset, chapterPaging.limit);
       const chapterRecords = job.book.chapters.slice(
@@ -1532,7 +1553,7 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
         chapterPaging.offset + chapterPaging.limit,
       );
       const imagePage = paginateItems(
-        job.pendingImages ?? [],
+        job.pendingImages,
         imagePaging.offset,
         imagePaging.limit,
       );
@@ -1620,6 +1641,7 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
       const result = await planBookTranslation(bookId, {
         parts,
         prompt: args.prompt === true,
+        processIllustrations: optionalBooleanArg(args, "process_illustrations"),
       });
       return textContent(JSON.stringify(result, null, 2));
     }
@@ -1629,6 +1651,7 @@ async function callTool(name: string, args: Record<string, unknown>, request: Re
       if (!bookId) return textContent("Error: 'bookId' is required", true);
       const result = await verifyBookTranslation(bookId, {
         strict: args.strict === true,
+        requireImageCompletion: optionalBooleanArg(args, "require_image_completion"),
         ...(typeof args.offset === "number" ? { offset: args.offset } : {}),
         ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
       });
@@ -2050,8 +2073,18 @@ async function handleRpc(message: any, request: Request): Promise<unknown | null
       protocolVersion,
       capabilities: { tools: { listChanged: false } },
       serverInfo: SERVER_INFO,
-      instructions:
-        "Shuyi (书译) MCP server. Use upload_file to store a small file in one request (UTF-8 text via content or binary via content_base64), list_uploads to browse uploads, get_upload to read extracted text or images, and delete_upload to remove a file. For large files (e.g. large EPUB/PDF/MOBI up to the upload limit), do NOT send the whole file as one base64 JSON payload; use the chunked/resumable workflow begin_upload -> upload_file_chunk -> finish_upload instead (or abort_upload to discard an incomplete session). Each chunk carries at most 16 MB raw bytes (4 MB recommended; base64 is encoded per chunk via content_base64, or text via content), chunks may arrive out of order, resending the same chunk_index overwrites it idempotently, total_chunks/chunk_index are validated, all chunks are required before finish_upload assembles the file, and the total obeys the upload limit (1 GB by default). Incomplete sessions live under UPLOADS_DIR/.mcp-uploads/<uploadId>/ and never appear in list_uploads; they are cleaned up on finish/abort/failure or after 24h of inactivity. Uploading an EPUB, PDF or MOBI book automatically preprocesses it into translation chapters; upload_file and finish_upload wait for preprocessing by default and return translation metadata, while finish_upload accepts wait_for_processing: false (or async: true) to return immediately with translation.processing: true and translation.bookPath (then poll GET /api/books/<bookId> for book.preprocess stage/label/progress and book.status/message, or call get_translation_job, which waits for preprocessing and surfaces preprocessing errors). Use list_virtual_files and read_virtual_file to browse books under /library (source/ holds original chapters, chapters/ holds translated Chinese, images/ holds extracted illustrations, glossary.json holds the shared terminology). Large list responses (list_uploads, list_virtual_files, get_translation_job, list_book_images) are paginated: pass offset/limit and follow nextOffset while hasMore is true. Long files should be read in chunks with read_virtual_file's offset + max_chars; responses include totalChars, truncated, hasMore and nextOffset. For model translation jobs, call get_translation_job first and follow its 'prompt' and 'instructions': call get_glossary before translating and follow its source→target terminology consistently, record important new names/terms with update_glossary so parallel sub-agents share them, read source chapters with read_virtual_file (reading subsequent chunks via offset until nextOffset is null), translate the whole book into Simplified Chinese, preserve every image placeholder such as ![caption](../images/img-0001.jpg) with the image path unchanged, and write translations back with save_translation_chapter (always include the Simplified Chinese chapter title as 'title'). For very long chapters whose full payload is too large, use save_translation_chapter_chunk with chunk_index/total_chunks instead; partial chunks do not count as translated until all chunks arrive and the final chunk finalizes exactly like save_translation_chapter. For illustrations, use the resumable, auditable image workflow: call claim_book_images (count, worker, lease_seconds, include_prompt) to lease pending images without marking them done; expired leases are automatically reclaimable, and release_book_images returns unfinished names. Call get_book_image (or read_virtual_file on /library/<bookId>/images/<name>) to receive an image directly as MCP image content with a prompt (pass original: true to inspect the untouched backup; do NOT use OCR tools). For images with foreign text, translate it to Simplified Chinese and rebuild preserving layout/style with an image editing/generation tool or a complete SVG (Noto Sans SC, no external resources); for screenshots/dialogs, use caption mode (mode: 'caption' with caption_zh or caption) so the original stays on top with a clean Chinese caption bar beneath. Submit one image with save_book_image or multiple results in one locked batch with save_book_images (items with name + image_base64 / svg / caption / mark_skipped; per-item ok/error; partial failures never mark failed images done; responses include pendingImages summary). Mark images without foreign text or already in Chinese with mark_skipped: true or mode: 'skip'. Inspect progress, leases and recent errors with get_image_workflow and audit_book_images (missing/unreadable/zero-byte files, missing backups, overlaps, invalid dimensions, stale claims), and roll back accidental changes with restore_book_images (from images/original/, optional mark_skipped). Image URLs support ?variant=original for the backup and ?thumb=1&w=360 (64..960) for cached thumbnails. Also translate the book title (titleZh), author name(s) (authorZh) and every chapter title into Simplified Chinese with update_translation_titles so toc.md, README.md and the UI are fully Chinese. For PDF books, the wrapper persists PDF layout blocks (layout.json) and rebuilds a layout-preserving translated.pdf after chapter saves; keep the same paragraph/heading count and order as the source chapter, or call save_pdf_page_translation with { bookId, page?, blocks: [{ blockId, text }] } (block ids such as p1-b0 from get_translation_job.pdf.pages) to place translations precisely. For books with many chapters, call plan_translation and automatically dispatch multiple sub-agents in parallel (one sub-agent per suggested part, each translating only its assigned chapters via read_virtual_file + save_translation_chapter), then merge titles/images and verify. Use plan_translation for a server-side pending-chapter plan with block/image counts, glossary guidance and dispatch instructions, get_pdf_chapter_blocks for per-chapter PDF block counts, and verify_translation for server-side end-to-end verification (hard checks plus content-quality warnings for coverage/CJK ratio, Markdown structure, missing normalized numbers, missing glossary targets and image placeholder order; strict=true fails on warnings), export_book for Markdown/JSON/ZIP download URLs, and create_backup for a full workspace backup ZIP download URL. To restore a backup, upload the backup ZIP (upload_file or chunked begin_upload -> upload_file_chunk -> finish_upload) and call restore_backup with uploadId (id, stored name, or file name from list_uploads) and conflict 'skip' (default; keeps existing books/uploads and reports them as skipped) or 'overwrite' (atomic book swap with rollback, overwrites existing uploads; unrelated data is never deleted). The same restore is available over HTTP as POST /api/backup/restore with multipart field 'file', raw application/zip, or JSON { uploadId, conflict }. API upload endpoint: POST /api/upload (multipart field 'file' or JSON content/content_base64); MCP chunked upload: begin_upload -> upload_file_chunk -> finish_upload (abort with abort_upload).",
+      instructions: [
+        "Shuyi (书译) MCP server. Use upload_file for small files (UTF-8 content or binary content_base64), list_uploads to browse, get_upload to read extracted text or images, and delete_upload to remove an upload.",
+        "For large uploads use begin_upload -> upload_file_chunk -> finish_upload (or abort_upload). Each raw chunk is at most 16 MB (4 MB recommended); encode each binary chunk separately. Chunks can arrive out of order and retrying an index overwrites it. All chunks are required before finishing, and the total obeys the upload limit (1 GB by default). Incomplete sessions are hidden from list_uploads and expire after 24h of inactivity.",
+        "Uploads of EPUB/PDF/MOBI are preprocessed into chapters. upload_file and finish_upload wait by default; finish_upload accepts wait_for_processing: false or async: true to run in the background. Poll GET /api/books/<bookId> for preprocess progress or call get_translation_job to wait for it.",
+        "Use list_virtual_files and read_virtual_file to browse /library. For paginated lists use offset/limit and follow nextOffset; read long files with offset/max_chars until nextOffset is null.",
+        "Start with get_translation_job or plan_translation and follow the returned prompt and instructions. Use get_glossary and record important terms with update_glossary. Translate source chapters into Simplified Chinese and preserve all image placeholders and paths. Save with save_translation_chapter including the Chinese title, or use save_translation_chapter_chunk for very long chapters; partial saves do not count until all chunks arrive.",
+        "If the user has already given a preference, pass it directly to get_translation_job or plan_translation as process_illustrations: true or false. Otherwise, when illustrations.decisionRequired is true, the coordinating agent asks illustrations.question.text in the client conversation and submits the matching yes/no tool arguments from the JSON result. Without an answer, leave illustrations pending. Text, title, author and table-of-contents translation can proceed independently. Parallel workers only translate their assigned chapter text and titles.",
+        "Start illustration work for a translation job only when illustrations.shouldProcess is true. Follow the job prompt: claim_book_images leases pending images, get_book_image sends them to a multimodal model without OCR, and save_book_images or save_book_image submits rebuilt, captioned or individually skipped images. Use get_image_workflow and audit_book_images for progress, release_book_images for unfinished leases, and restore_book_images to roll back accidental changes. Direct image tools also remain available for explicit image management.",
+        "Use update_translation_titles to save Chinese book/author/chapter titles. For PDF books, keep source paragraph/heading order and counts for layout-preserving PDF rebuilds, use get_pdf_chapter_blocks to check block counts or save_pdf_page_translation to translate specific blocks.",
+        "Use verify_translation for end-to-end verification. Pending images fail unless text-only was explicitly selected. Use require_image_completion: true to always require image completion; strict: true makes content-quality warnings fail too. Image placeholders are checked in either scope.",
+        "Use export_book for Markdown/JSON/ZIP download URLs and create_backup for a full workspace backup ZIP URL. For restore_backup, upload the ZIP first and pass uploadId and conflict: 'skip' (default) or 'overwrite'. The HTTP equivalents are POST /api/upload (multipart or JSON) and POST /api/backup/restore (multipart, raw ZIP, or JSON with uploadId and conflict).",
+      ].join(" "),
     });
   }
 
